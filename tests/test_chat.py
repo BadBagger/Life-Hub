@@ -1,10 +1,11 @@
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 from lifeai import db
 from lifeai.ai_provider import AssistantTurn, ToolCall, dispatch_tool_call
-from lifeai.chat import run_chat_loop
+from lifeai.chat import _system_prompt, run_chat_loop
 
 
 class StubProvider:
@@ -77,6 +78,21 @@ class ChatLoopTests(unittest.TestCase):
         )
         self.assertIn("Hi there!", outputs)
 
+    def test_system_prompt_grounds_the_model_in_the_real_current_date(self) -> None:
+        provider = StubProvider([AssistantTurn(content="Hi there!")])
+        inputs = iter(["hello", "exit"])
+        run_chat_loop(
+            self.connection,
+            provider,
+            input_fn=lambda _prompt: next(inputs),
+            print_fn=lambda _text: None,
+        )
+        system_message = provider.seen_messages[0][0]
+        self.assertEqual("system", system_message["role"])
+        today = datetime.now(timezone.utc).date().isoformat()
+        self.assertIn(today, system_message["content"])
+        self.assertIn("no other source of the current date", system_message["content"])
+
     def test_tool_call_executes_against_real_db_then_final_reply(self) -> None:
         provider = StubProvider(
             [
@@ -124,6 +140,26 @@ class ChatLoopTests(unittest.TestCase):
             print_fn=outputs.append,
         )
         self.assertTrue(any("too many steps" in text for text in outputs))
+
+
+class SystemPromptTests(unittest.TestCase):
+    def test_injected_date_matches_the_given_moment_exactly(self) -> None:
+        # A fixed, known Monday so the weekday name is deterministic too.
+        fixed_moment = datetime(2026, 7, 20, 12, 0, tzinfo=timezone.utc)
+        prompt = _system_prompt(now=fixed_moment)
+        self.assertIn("2026-07-20", prompt)
+        self.assertIn("Monday", prompt)
+
+    def test_date_lookup_table_gives_correct_weekday_for_each_real_calendar_date(self) -> None:
+        # This is the actual bug that shipped: gpt-4o-mini, told only "today
+        # is 2026-07-20 (Monday)", computed "this Friday" as 2026-07-22 --
+        # a Wednesday. The table must let it look up rather than calculate.
+        fixed_moment = datetime(2026, 7, 20, 12, 0, tzinfo=timezone.utc)
+        prompt = _system_prompt(now=fixed_moment)
+        self.assertIn("2026-07-20 Monday (today)", prompt)
+        self.assertIn("2026-07-21 Tuesday (tomorrow)", prompt)
+        self.assertIn("2026-07-24 Friday", prompt)
+        self.assertNotIn("2026-07-22 Friday", prompt)  # the actual wrong answer the model gave
 
 
 if __name__ == "__main__":
