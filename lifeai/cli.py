@@ -13,18 +13,69 @@ from . import db
 DEFAULT_DATABASE = Path(__file__).resolve().parent.parent / "data" / "lifehub.db"
 
 
-def command_chat(args: argparse.Namespace) -> int:
-    from .chat import run_chat_loop
+def _build_provider_pool(only: str | None = None):
+    """Build an ordered ProviderPool from whichever API keys are configured.
+
+    Order: Claude → GPT-4o → GPT-4o-mini (cheapest fallback).
+    Pass `only` to force a single provider by name ("claude" or "openai").
+    Returns a ProviderPool (even with one entry) so the chat loop always
+    gets the same interface regardless of how many providers are available.
+    """
+    import os
+    from .providers.provider_pool import ProviderPool
+    from .providers.claude_provider import ClaudeProvider, ClaudeProviderError
     from .providers.openai_provider import OpenAIProvider, OpenAIProviderError
 
+    pairs = []
+    errors = []
+
+    want_claude = only in (None, "claude")
+    want_openai = only in (None, "openai")
+
+    if want_claude:
+        try:
+            p = ClaudeProvider()
+            pairs.append((p.model, p))
+        except ClaudeProviderError as exc:
+            errors.append(f"Claude: {exc}")
+
+    if want_openai:
+        # Prefer the model in OPENAI_MODEL if set; otherwise try gpt-4o then mini.
+        custom = os.environ.get("OPENAI_MODEL")
+        models = [custom] if custom else ["gpt-4o", "gpt-4o-mini"]
+        for model in models:
+            try:
+                p = OpenAIProvider(model=model)
+                pairs.append((model, p))
+                break
+            except OpenAIProviderError as exc:
+                errors.append(f"OpenAI ({model}): {exc}")
+
+    if not pairs:
+        msg = "No AI providers are available. Set at least one API key:\n"
+        msg += "  ANTHROPIC_API_KEY  for Claude\n"
+        msg += "  OPENAI_API_KEY     for OpenAI\n"
+        if errors:
+            msg += "\nErrors encountered:\n" + "\n".join(f"  {e}" for e in errors)
+        raise RuntimeError(msg)
+
+    if errors:
+        print(f"Note: some providers skipped — {'; '.join(errors)}", file=sys.stderr)
+
+    return ProviderPool(pairs)
+
+
+def command_chat(args: argparse.Namespace) -> int:
+    from .chat import run_chat_loop
+
     try:
-        provider = OpenAIProvider()
-    except OpenAIProviderError as exc:
+        pool = _build_provider_pool(only=getattr(args, "provider", None))
+    except RuntimeError as exc:
         print(f"Can't start chat: {exc}", file=sys.stderr)
         return 1
     connection = _connect(args)
     try:
-        run_chat_loop(connection, provider)
+        run_chat_loop(connection, pool, fresh=args.fresh)
     finally:
         connection.close()
     return 0
@@ -228,7 +279,17 @@ def build_parser() -> argparse.ArgumentParser:
     briefing.set_defaults(handler=command_briefing)
 
     chat = subparsers.add_parser(
-        "chat", help="Talk to the life hub in plain English (requires OPENAI_API_KEY)."
+        "chat",
+        help="Talk to the life hub in plain English. Uses Claude and/or OpenAI based on available API keys.",
+    )
+    chat.add_argument(
+        "--fresh", action="store_true", help="Ignore any saved conversation and start clean."
+    )
+    chat.add_argument(
+        "--provider",
+        choices=("claude", "openai"),
+        default=None,
+        help="Force a specific provider instead of auto-detecting from available keys.",
     )
     chat.set_defaults(handler=command_chat)
 

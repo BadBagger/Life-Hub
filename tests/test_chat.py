@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -5,19 +6,22 @@ from pathlib import Path
 
 from lifeai import db
 from lifeai.ai_provider import AssistantTurn, ToolCall, dispatch_tool_call
-from lifeai.chat import _system_prompt, run_chat_loop
+from lifeai.chat import _load_history, _safe_truncate, _system_prompt, run_chat_loop
 
 
 class StubProvider:
-    """A scripted AIProvider: returns each queued turn in order. No network calls."""
+    """A scripted AIProvider: returns/raises each queued turn in order. No network calls."""
 
-    def __init__(self, turns: list[AssistantTurn]) -> None:
+    def __init__(self, turns: list[AssistantTurn | Exception]) -> None:
         self._turns = list(turns)
         self.seen_messages: list[list[dict]] = []
 
     def get_completion(self, messages, tools):
         self.seen_messages.append([dict(message) for message in messages])
-        return self._turns.pop(0)
+        turn = self._turns.pop(0)
+        if isinstance(turn, Exception):
+            raise turn
+        return turn
 
 
 class DispatchToolCallTests(unittest.TestCase):
@@ -61,6 +65,9 @@ class ChatLoopTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.connection = db.connect(Path(self.temp.name) / "lifehub.db")
         db.initialize_database(self.connection)
+        # Always an isolated path -- never touch the real project's saved
+        # conversation while running tests.
+        self.history_path = Path(self.temp.name) / "conversation.json"
 
     def tearDown(self) -> None:
         self.connection.close()
@@ -75,8 +82,9 @@ class ChatLoopTests(unittest.TestCase):
             provider,
             input_fn=lambda _prompt: next(inputs),
             print_fn=outputs.append,
+            history_path=self.history_path,
         )
-        self.assertIn("Hi there!", outputs)
+        self.assertTrue(any("Hi there!" in text for text in outputs))
 
     def test_system_prompt_grounds_the_model_in_the_real_current_date(self) -> None:
         provider = StubProvider([AssistantTurn(content="Hi there!")])
@@ -86,6 +94,7 @@ class ChatLoopTests(unittest.TestCase):
             provider,
             input_fn=lambda _prompt: next(inputs),
             print_fn=lambda _text: None,
+            history_path=self.history_path,
         )
         system_message = provider.seen_messages[0][0]
         self.assertEqual("system", system_message["role"])
@@ -110,8 +119,9 @@ class ChatLoopTests(unittest.TestCase):
             provider,
             input_fn=lambda _prompt: next(inputs),
             print_fn=outputs.append,
+            history_path=self.history_path,
         )
-        self.assertIn("Added eggs to the fridge.", outputs)
+        self.assertTrue(any("Added eggs to the fridge." in text for text in outputs))
         items = db.list_fridge_items(self.connection)
         self.assertEqual(["Eggs"], [item["name"] for item in items])
 
@@ -122,6 +132,7 @@ class ChatLoopTests(unittest.TestCase):
             provider,
             input_fn=lambda _prompt: "exit",
             print_fn=lambda _text: None,
+            history_path=self.history_path,
         )
         self.assertEqual([], provider.seen_messages)
 
@@ -138,8 +149,133 @@ class ChatLoopTests(unittest.TestCase):
             provider,
             input_fn=lambda _prompt: next(inputs),
             print_fn=outputs.append,
+            history_path=self.history_path,
         )
         self.assertTrue(any("too many steps" in text for text in outputs))
+
+    def test_conversation_persists_across_a_restart(self) -> None:
+        first_provider = StubProvider([AssistantTurn(content="Got it, tracking that.")])
+        first_inputs = iter(["remember I hate cilantro", "exit"])
+        run_chat_loop(
+            self.connection,
+            first_provider,
+            input_fn=lambda _prompt: next(first_inputs),
+            print_fn=lambda _text: None,
+            history_path=self.history_path,
+        )
+
+        second_provider = StubProvider([AssistantTurn(content="Noted.")])
+        second_inputs = iter(["what did I just tell you", "exit"])
+        run_chat_loop(
+            self.connection,
+            second_provider,
+            input_fn=lambda _prompt: next(second_inputs),
+            print_fn=lambda _text: None,
+            history_path=self.history_path,
+        )
+
+        first_call_messages = second_provider.seen_messages[0]
+        contents = [message.get("content") for message in first_call_messages]
+        self.assertIn("remember I hate cilantro", contents)
+        self.assertIn("Got it, tracking that.", contents)
+
+    def test_fresh_flag_ignores_saved_history(self) -> None:
+        first_provider = StubProvider([AssistantTurn(content="Got it, tracking that.")])
+        first_inputs = iter(["remember I hate cilantro", "exit"])
+        run_chat_loop(
+            self.connection,
+            first_provider,
+            input_fn=lambda _prompt: next(first_inputs),
+            print_fn=lambda _text: None,
+            history_path=self.history_path,
+        )
+
+        second_provider = StubProvider([AssistantTurn(content="Hi!")])
+        second_inputs = iter(["hello", "exit"])
+        run_chat_loop(
+            self.connection,
+            second_provider,
+            input_fn=lambda _prompt: next(second_inputs),
+            print_fn=lambda _text: None,
+            history_path=self.history_path,
+            fresh=True,
+        )
+
+        first_call_messages = second_provider.seen_messages[0]
+        # Only the fresh system message and this turn's user message -- none
+        # of the earlier saved conversation.
+        self.assertEqual(2, len(first_call_messages))
+
+    def test_fresh_command_mid_session_clears_history(self) -> None:
+        provider = StubProvider([AssistantTurn(content="Reply one."), AssistantTurn(content="Reply two.")])
+        inputs = iter(["remember I hate cilantro", "fresh", "hello again", "exit"])
+        outputs: list[str] = []
+        run_chat_loop(
+            self.connection,
+            provider,
+            input_fn=lambda _prompt: next(inputs),
+            print_fn=outputs.append,
+            history_path=self.history_path,
+        )
+        self.assertTrue(any("fresh conversation" in text for text in outputs))
+        second_call_messages = provider.seen_messages[1]
+        contents = [message.get("content") for message in second_call_messages]
+        self.assertNotIn("remember I hate cilantro", contents)
+
+    def test_backend_error_does_not_crash_the_session_and_can_retry(self) -> None:
+        provider = StubProvider([ConnectionError("network blip"), AssistantTurn(content="Now it works.")])
+        inputs = iter(["hello", "hello again", "exit"])
+        outputs: list[str] = []
+        run_chat_loop(
+            self.connection,
+            provider,
+            input_fn=lambda _prompt: next(inputs),
+            print_fn=outputs.append,
+            history_path=self.history_path,
+        )
+        self.assertTrue(any("Something went wrong" in text for text in outputs))
+        self.assertTrue(any("Now it works." in text for text in outputs))
+
+
+class HistoryPersistenceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.path = Path(self.temp.name) / "conversation.json"
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def test_load_history_returns_empty_list_for_missing_file(self) -> None:
+        self.assertEqual([], _load_history(self.path))
+
+    def test_load_history_returns_empty_list_for_corrupt_file(self) -> None:
+        self.path.write_text("not valid json {{{", encoding="utf-8")
+        self.assertEqual([], _load_history(self.path))
+
+    def test_load_history_drops_any_saved_system_message(self) -> None:
+        self.path.write_text(
+            json.dumps(
+                [
+                    {"role": "system", "content": "stale date table from days ago"},
+                    {"role": "user", "content": "hi"},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        loaded = _load_history(self.path)
+        self.assertEqual([{"role": "user", "content": "hi"}], loaded)
+
+    def test_safe_truncate_never_leaves_an_orphaned_tool_message_at_the_front(self) -> None:
+        messages = [
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "x"}]},
+            {"role": "tool", "tool_call_id": "x", "content": "result"},
+            {"role": "assistant", "content": "b"},
+            {"role": "user", "content": "c"},
+        ]
+        # Limit lands exactly on the orphaned "tool" message.
+        trimmed = _safe_truncate(messages, 3)
+        self.assertNotEqual("tool", trimmed[0]["role"] if trimmed else None)
 
 
 class SystemPromptTests(unittest.TestCase):

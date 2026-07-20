@@ -2,11 +2,21 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Callable
 
-from .ai_provider import TOOLS, AIProvider, dispatch_tool_call
+from .ai_provider import TOOLS, AIProvider, AssistantTurn, dispatch_tool_call
+from .providers.provider_pool import ProviderPool, ProviderExhaustedError
+
+DEFAULT_HISTORY_PATH = Path(__file__).resolve().parent.parent / "data" / "conversation.json"
+
+# Keep the persisted transcript bounded so it can't grow forever and quietly
+# balloon token cost every session. Chosen to comfortably cover a normal
+# session's worth of back-and-forth without needing to think about it.
+MAX_HISTORY_MESSAGES = 40
 
 # Models are unreliable at calendar arithmetic even when told "today" --
 # verified live: given "today is 2026-07-20 (Monday)", gpt-4o-mini computed
@@ -47,7 +57,13 @@ you only pretended to do is not.
 When you take an action, briefly confirm exactly what you did in plain \
 language, including the exact date you used, so a wrong guess is easy to \
 catch. When a request is ambiguous (e.g. which item/task they mean), ask \
-a short clarifying question instead of guessing.
+a short clarifying question instead of guessing -- this includes when a \
+list tool returns more than one match for what the user described (e.g. \
+two cleaning tasks both named "Vacuum"). Do not resolve that kind of \
+ambiguity yourself by acting on every match, and do not act on just one of \
+them and hope it's the right one -- name the specific matches you found \
+(with whatever distinguishes them, like area or due date) and ask which \
+one they mean, unless the user's wording already said "all" or "both."
 
 You do not have any other capability yet: no smart-home device control, \
 no other app integrations, no web access. If asked for something outside \
@@ -77,7 +93,7 @@ def _system_prompt(*, now: datetime | None = None) -> str:
 
 def _run_tool_round(
     connection: sqlite3.Connection,
-    provider: AIProvider,
+    provider: AIProvider | ProviderPool,
     messages: list[dict[str, Any]],
 ) -> str:
     """Call the provider, executing any tool calls, until it produces a plain reply."""
@@ -114,22 +130,91 @@ def _run_tool_round(
 
 
 def _dumps(value: Any) -> str:
-    import json
-
     return json.dumps(value, default=str)
+
+
+def _load_history(path: Path) -> list[dict[str, Any]]:
+    """Return prior turns from disk, if any. Never raises on a missing/bad file."""
+
+    if not path.is_file():
+        return []
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(data, list):
+        return []
+    # The saved system message (if any, from an older format) is never
+    # replayed -- a fresh one is always generated so the date-lookup table
+    # can't go stale across a restart on a different day.
+    return [message for message in data if isinstance(message, dict) and message.get("role") != "system"]
+
+
+def _safe_truncate(messages: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    """Keep the last `limit` messages without leaving an orphaned tool response
+    at the front (a `tool` message needs its preceding tool-call message)."""
+
+    if len(messages) <= limit:
+        return messages
+    trimmed = messages[-limit:]
+    while trimmed and trimmed[0].get("role") == "tool":
+        trimmed = trimmed[1:]
+    return trimmed
+
+
+def _save_history(path: Path, messages: list[dict[str, Any]]) -> None:
+    non_system = [message for message in messages if message.get("role") != "system"]
+    to_save = _safe_truncate(non_system, MAX_HISTORY_MESSAGES)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(".tmp")
+        with temporary.open("w", encoding="utf-8") as handle:
+            json.dump(to_save, handle, indent=2)
+        temporary.replace(path)
+    except OSError:
+        pass  # Losing the persisted transcript isn't worth crashing the session over.
+
+
+def _provider_label(provider: AIProvider | ProviderPool) -> str:
+    return getattr(provider, "label", type(provider).__name__)
 
 
 def run_chat_loop(
     connection: sqlite3.Connection,
-    provider: AIProvider,
+    provider: AIProvider | ProviderPool,
     *,
     input_fn: Callable[[str], str] = input,
     print_fn: Callable[[str], None] = print,
+    history_path: Path | None = None,
+    fresh: bool = False,
 ) -> None:
-    """A REPL: type a message, get a reply, `exit`/`quit` to stop."""
+    """A REPL: type a message, get a reply, `exit`/`quit` to stop.
 
-    messages: list[dict[str, Any]] = [{"role": "system", "content": _system_prompt()}]
-    print_fn("Life hub ready. Type a message, or 'exit' to quit.")
+    Conversation history persists to `history_path` (default
+    `data/conversation.json`) across restarts, so context isn't lost every
+    time you close the window -- but the system message (today's date table)
+    is always regenerated fresh, never replayed from disk. Pass `fresh=True`
+    to ignore any saved history and start a clean conversation.
+
+    When `provider` is a ProviderPool, type `/switch` to cycle to the next
+    model manually. Rate-limit fallback happens automatically.
+    """
+
+    path = history_path or DEFAULT_HISTORY_PATH
+    saved = [] if fresh else _load_history(path)
+    messages: list[dict[str, Any]] = [{"role": "system", "content": _system_prompt()}, *saved]
+    if saved:
+        print_fn(f"(Continuing from {len(saved)} earlier message(s). Type 'fresh' to forget them.)")
+
+    pool = provider if isinstance(provider, ProviderPool) else None
+    pool_size = pool.count if pool else 1
+    switch_hint = "  /switch to change model" if pool and pool_size > 1 else ""
+    print_fn(
+        f"Life hub ready [{_provider_label(provider)}].  "
+        f"Type a message, 'exit' to quit.{switch_hint}"
+    )
+
     while True:
         try:
             user_input = input_fn("> ").strip()
@@ -139,7 +224,28 @@ def run_chat_loop(
             continue
         if user_input.casefold() in {"exit", "quit"}:
             break
+        if user_input.casefold() == "fresh":
+            messages = [{"role": "system", "content": _system_prompt()}]
+            _save_history(path, messages)
+            print_fn("Started a fresh conversation.")
+            continue
+        if user_input.casefold() == "/switch" and pool:
+            new_label = pool.switch()
+            print_fn(f"Switched to {new_label}.")
+            continue
         messages.append({"role": "user", "content": user_input})
-        reply = _run_tool_round(connection, provider, messages)
+        try:
+            reply = _run_tool_round(connection, provider, messages)
+        except ProviderExhaustedError as exc:
+            print_fn(f"All providers are rate-limited right now: {exc}")
+            print_fn("Your message wasn't lost -- try again in a moment.")
+            messages.pop()  # remove the user message so it can be resent
+            continue
+        except Exception as exc:  # noqa: BLE001 -- any backend failure must not kill the session
+            print_fn(f"Something went wrong talking to the AI backend: {exc}")
+            print_fn("Your message wasn't lost -- try again, or rephrase it.")
+            messages.pop()
+            continue
         messages.append({"role": "assistant", "content": reply})
-        print_fn(reply)
+        print_fn(f"[{_provider_label(provider)}] {reply}")
+        _save_history(path, messages)

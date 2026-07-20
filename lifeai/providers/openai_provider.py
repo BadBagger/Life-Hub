@@ -19,12 +19,20 @@ import os
 from typing import Any
 
 from ..ai_provider import AssistantTurn, ToolCall
+from .provider_pool import register_rate_limit_type
 
 DEFAULT_MODEL = "gpt-4o-mini"
 
 
 class OpenAIProviderError(RuntimeError):
     """Raised when the OpenAI provider is misconfigured or a call fails."""
+
+
+class OpenAIRateLimitError(OpenAIProviderError):
+    """Raised on rate-limit or quota exhaustion so the pool can fall back."""
+
+
+register_rate_limit_type(OpenAIRateLimitError)
 
 
 class OpenAIProvider:
@@ -49,12 +57,21 @@ class OpenAIProvider:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]],
     ) -> AssistantTurn:
-        response = self._client.chat.completions.create(
-            model=self.model,
-            messages=messages,
-            tools=tools,
-            tool_choice="auto",
-        )
+        try:
+            from openai import RateLimitError as _OpenAIRateLimitError
+        except ImportError:
+            _OpenAIRateLimitError = None  # type: ignore[assignment,misc]
+        try:
+            response = self._client.chat.completions.create(
+                model=self.model,
+                messages=messages,
+                tools=tools,
+                tool_choice="auto",
+            )
+        except Exception as exc:
+            if _OpenAIRateLimitError and isinstance(exc, _OpenAIRateLimitError):
+                raise OpenAIRateLimitError(str(exc)) from exc
+            raise
         message = response.choices[0].message
         tool_calls = []
         for call in message.tool_calls or []:
