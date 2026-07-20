@@ -240,8 +240,19 @@ def _run_claude_code(
        uses the existing OAuth login from the app).
     """
     if not os.environ.get("ANTHROPIC_API_KEY"):
-        from .relay_ui import send_and_receive
-        send_and_receive(message, print_fn=print_fn)
+        print_fn(
+            "[Claude Code] No ANTHROPIC_API_KEY set.\n"
+            "  The subprocess relay runs silently in the background — no windows pop up.\n"
+            "  To enable it:\n"
+            "    1. Create a free account at console.anthropic.com (free credits on signup)\n"
+            "    2. Generate an API key under API Keys\n"
+            "    3. In your own terminal (not here): setx ANTHROPIC_API_KEY \"sk-ant-...\"\n"
+            "    4. Restart the hub\n"
+            "\n"
+            "  UI-automation mode (controls the visible Claude window) is also available\n"
+            "  but always brings Claude to the foreground — not suitable for background use.\n"
+            "  Enable it by passing --claude-ui when starting the hub."
+        )
         return
 
     # ── subprocess path (requires ANTHROPIC_API_KEY) ─────────────────────────

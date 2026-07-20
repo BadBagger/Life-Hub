@@ -219,17 +219,9 @@ def run_chat_loop(
     )
     print_fn("  Routing: Claude Code | Codex | HomeMind | internal (auto-detected per message)")
 
-    # Inform the user which Claude Code relay mode is active.
     import os as _os
-    if not _os.environ.get("ANTHROPIC_API_KEY"):
-        print_fn(
-            "  Claude Code relay: UI-automation mode (controls the Claude desktop window).\n"
-            "  Keep the Claude app open for coding tasks, or it will be launched automatically."
-        )
-    else:
-        print_fn(
-            "  Claude Code relay: subprocess mode (ANTHROPIC_API_KEY detected)."
-        )
+    if _os.environ.get("ANTHROPIC_API_KEY"):
+        print_fn("  Claude Code relay: active (subprocess mode, runs in background).")
 
     while True:
         try:
