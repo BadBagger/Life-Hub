@@ -28,6 +28,7 @@ flow back into the hub window without opening a separate terminal.
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -48,60 +49,122 @@ HOMEMIND_ROOT = Path(
 )
 
 # ---------------------------------------------------------------------------
-# Routing patterns
+# Routing — explicit override patterns (always respected, no AI needed)
 # ---------------------------------------------------------------------------
-
-_INTERNAL_RE = re.compile(
-    r"\b(fridge|pantry|milk|eggs|expires?|expir|food|groceri|cleaning|vacuum|mop|"
-    r"sweep|dust|laundry|trash|dishes|clean|briefing|what'?s? due|overdue|"
-    r"work item|task|todo|to-?do|schedule|remind)\b",
-    re.IGNORECASE,
-)
-
-_HOMEMIND_RE = re.compile(
-    r"\b(lead|outreach|pitch|prospect|starter site|website pitch|candler|arden|"
-    r"agency|smithware|homemind|acquisition|email.?ready|campaign|finding|audit)\b",
-    re.IGNORECASE,
-)
-
-_CODEX_RE = re.compile(
-    r"\b(android|ios|iphone|mobile app|phone app|react.?native|flutter|"
-    r"swift(?:ui)?|kotlin|expo|apk|playstore|app.?store|native app)\b",
-    re.IGNORECASE,
-)
-
-_CLAUDE_CODE_RE = re.compile(
-    r"\b(code|script|python|automat|function|class|bug|fix|refactor|build|"
-    r"deploy|web|html|css|javascript|typescript|api|server|database|sql|"
-    r"git|repo|file|folder|terminal|bash|powershell|install|package|test|"
-    r"debug|error|implement|feature|project)\b",
-    re.IGNORECASE,
-)
 
 _STOP_RE = re.compile(
     r"\b(stop session|end session|go back|switch to internal|switch to home|"
-    r"cancel session|reset)\b",
+    r"cancel session|reset|back to hub|back to life hub)\b",
     re.IGNORECASE,
 )
-
 _SWITCH_CLAUDE_RE = re.compile(
     r"\b(switch to claude|use claude|claude code please|ask claude)\b",
     re.IGNORECASE,
 )
-
 _SWITCH_CODEX_RE = re.compile(
     r"\b(switch to codex|use codex|open codex|ask codex|codex please)\b",
     re.IGNORECASE,
 )
-
 _SWITCH_HOMEMIND_RE = re.compile(
     r"\b(switch to homemind|use homemind|ask homemind|open homemind)\b",
     re.IGNORECASE,
 )
 
+# ---------------------------------------------------------------------------
+# AI classifier — understands intent rather than keyword-matching
+# ---------------------------------------------------------------------------
 
-def _classify(message: str, current: str | None) -> str:
-    """Return destination: 'internal', 'homemind', 'claude_code', or 'codex'."""
+_CLASSIFIER_SYSTEM = """You are a routing assistant for a personal AI hub called Life Hub.
+Your only job is to read the user's message and decide which backend should handle it.
+
+The four destinations are:
+
+  internal    — personal life management: what's in the fridge, food expiring,
+                cleaning tasks (vacuum, mop, laundry, dishes), recurring chores,
+                work todo items / deadlines, and daily briefings about all three.
+
+  claude_code — any software development or technical work: building a feature,
+                changing something in a website or app, writing or editing code,
+                fixing a bug, setting something up, working on a file or project,
+                technical questions, automation. If the job involves a computer
+                doing work on a codebase, this is it.
+
+  codex       — specifically mobile or phone app development: Android, iOS,
+                React Native, Flutter, Swift, Kotlin. Use this when the task is
+                explicitly about a phone/tablet native app.
+
+  homemind    — business lead generation and agency work: reaching out to local
+                businesses, starter website pitches, prospect research, outreach
+                drafts, checking which leads are ready to contact, business
+                findings and audits.
+
+Current active session: {current}
+
+If a session is already active (not "internal"), lean toward keeping it unless
+the message is clearly asking for something different.
+
+Respond with JSON only — no explanation, no markdown:
+{{"destination": "internal" | "claude_code" | "codex" | "homemind", "reason": "one short sentence"}}"""
+
+
+def _ai_classify(message: str, current: str) -> str:
+    """Use a small fast model to classify intent. Falls back to sticky/internal on error."""
+    # Try OpenAI first (gpt-4o-mini is cheap and fast for this).
+    openai_key = os.environ.get("OPENAI_API_KEY")
+    anthropic_key = os.environ.get("ANTHROPIC_API_KEY")
+
+    prompt = _CLASSIFIER_SYSTEM.format(current=current or "internal")
+
+    if openai_key:
+        try:
+            from openai import OpenAI
+            client = OpenAI(api_key=openai_key)
+            resp = client.chat.completions.create(
+                model="gpt-4o-mini",
+                messages=[
+                    {"role": "system", "content": prompt},
+                    {"role": "user", "content": message},
+                ],
+                max_tokens=60,
+                temperature=0,
+            )
+            raw = resp.choices[0].message.content or ""
+            data = json.loads(raw.strip())
+            dest = data.get("destination", "")
+            if dest in {"internal", "claude_code", "codex", "homemind"}:
+                return dest
+        except Exception:  # noqa: BLE001
+            pass
+
+    if anthropic_key:
+        try:
+            import anthropic
+            client = anthropic.Anthropic(api_key=anthropic_key)
+            resp = client.messages.create(
+                model="claude-haiku-4-5-20251001",
+                max_tokens=60,
+                system=prompt,
+                messages=[{"role": "user", "content": message}],
+            )
+            raw = resp.content[0].text if resp.content else ""
+            data = json.loads(raw.strip())
+            dest = data.get("destination", "")
+            if dest in {"internal", "claude_code", "codex", "homemind"}:
+                return dest
+        except Exception:  # noqa: BLE001
+            pass
+
+    # Fallback: keep current session, or internal.
+    return current if current in {"claude_code", "codex", "homemind"} else "internal"
+
+
+def _classify(message: str, current: str) -> str:
+    """Classify a message into a routing destination.
+
+    Explicit override commands are handled instantly with regex. Everything
+    else goes to the AI classifier so intent — not surface keywords — decides.
+    """
+    # Explicit imperative overrides — always respected.
     if _STOP_RE.search(message):
         return "internal"
     if _SWITCH_CLAUDE_RE.search(message):
@@ -111,22 +174,7 @@ def _classify(message: str, current: str | None) -> str:
     if _SWITCH_HOMEMIND_RE.search(message):
         return "homemind"
 
-    # Strong explicit match wins regardless of current session.
-    if _CODEX_RE.search(message):
-        return "codex"
-    if _HOMEMIND_RE.search(message):
-        return "homemind"
-    if _INTERNAL_RE.search(message):
-        return "internal"
-
-    # Sticky: keep current session alive if no explicit switch signal.
-    if current in {"claude_code", "codex", "homemind"}:
-        return current
-
-    # Default new sessions to Claude Code for general coding; internal otherwise.
-    if _CLAUDE_CODE_RE.search(message):
-        return "claude_code"
-    return "internal"
+    return _ai_classify(message, current)
 
 
 # ---------------------------------------------------------------------------
