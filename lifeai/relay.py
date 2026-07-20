@@ -41,9 +41,41 @@ from typing import Callable
 # Paths
 # ---------------------------------------------------------------------------
 
-CLAUDE_EXE = Path(
-    r"C:\Users\KyleB\AppData\Roaming\Claude\claude-code\2.1.215\claude.exe"
-)
+def _find_claude_exe() -> Path | None:
+    """Locate the Claude Code executable.
+
+    Tries (in order):
+    1. PATH — works if the user has claude on their PATH.
+    2. The AppData\\Roaming junction — this is a package junction on Windows
+       and Python 3.14's Path.is_dir() does not follow it, so we fall through
+       to the resolved LocalCache target instead.
+    3. The resolved LocalCache\\Packages target of that junction.
+    """
+    import shutil, os
+
+    on_path = shutil.which("claude")
+    if on_path:
+        return Path(on_path)
+
+    # The Roaming path is a junction; os.path.realpath resolves it.
+    roaming = r"C:\Users\KyleB\AppData\Roaming\Claude\claude-code"
+    real_root = Path(os.path.realpath(roaming))
+    if real_root != Path(roaming) and real_root.is_dir():
+        candidates = sorted(real_root.glob("*/claude.exe"), reverse=True)
+        if candidates:
+            return candidates[0]
+
+    # Direct LocalCache fallback for Windows Store / MSIX package installs.
+    import glob as _glob
+    pattern = r"C:\Users\KyleB\AppData\Local\Packages\Claude_*\LocalCache\Roaming\Claude\claude-code\*\claude.exe"
+    hits = sorted(_glob.glob(pattern), reverse=True)
+    if hits:
+        return Path(hits[0])
+
+    return None
+
+
+CLAUDE_EXE: Path | None = _find_claude_exe()
 HOMEMIND_ROOT = Path(
     r"C:\Users\KyleB\Documents\Codex\2026-07-16\system-prompt-homemind-web-improvement-agency"
 )
@@ -200,8 +232,12 @@ def _run_claude_code(
     print_fn: Callable[[str], None],
 ) -> None:
     """Send a message to Claude Code CLI and stream the response."""
-    if not CLAUDE_EXE.is_file():
-        print_fn(f"[Claude Code not found at {CLAUDE_EXE}]")
+    exe = CLAUDE_EXE
+    if exe is None:
+        print_fn(
+            "[Claude Code not found. Make sure it is installed and either on "
+            "PATH or in C:\\Users\\KyleB\\AppData\\Roaming\\Claude\\claude-code\\]"
+        )
         return
 
     if not session.claude_session_id:
@@ -211,7 +247,7 @@ def _run_claude_code(
         resume_args = ["--resume", session.claude_session_id]
 
     cmd = [
-        str(CLAUDE_EXE),
+        str(exe),
         "-p",
         "--output-format", "stream-json",
         *resume_args,
