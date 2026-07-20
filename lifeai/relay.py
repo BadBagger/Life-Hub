@@ -264,6 +264,10 @@ def _parse_claude_json(line: str, print_fn: Callable[[str], None]) -> None:
     try:
         event = json.loads(line)
     except json.JSONDecodeError:
+        # Plain-text lines from the CLI (e.g. "Not logged in") — surface them.
+        stripped = line.strip()
+        if stripped:
+            print_fn(stripped)
         return
     if event.get("type") == "assistant":
         message = event.get("message", {})
@@ -271,7 +275,17 @@ def _parse_claude_json(line: str, print_fn: Callable[[str], None]) -> None:
             if block.get("type") == "text" and block.get("text"):
                 print_fn(block["text"])
     elif event.get("type") == "result" and event.get("is_error"):
-        print_fn(f"[Claude Code error: {event.get('result', 'unknown')}]")
+        result = event.get("result", "unknown")
+        if "not logged in" in result.lower() or "login" in result.lower():
+            print_fn(
+                "[Claude Code: not authenticated for subprocess mode.]\n"
+                "Claude Code's interactive login doesn't carry into background processes.\n"
+                "Fix: set ANTHROPIC_API_KEY as a Windows env var:\n"
+                "  setx ANTHROPIC_API_KEY \"sk-ant-...\"  (in your own terminal, not here)\n"
+                "Get a key at: console.anthropic.com  →  API Keys"
+            )
+        else:
+            print_fn(f"[Claude Code error: {result}]")
 
 
 # ---------------------------------------------------------------------------
@@ -410,7 +424,9 @@ def _stream_subprocess(
     print_fn: Callable[[str], None],
     parser: Callable[[str, Callable[[str], None]], None],
 ) -> None:
-    """Run cmd, stream stdout line by line through parser, print stderr on error."""
+    """Run cmd, stream stdout line by line through parser; also stream stderr."""
+    import threading
+
     try:
         proc = subprocess.Popen(
             cmd,
@@ -428,16 +444,39 @@ def _stream_subprocess(
         print_fn(f"[Launch error: {exc}]")
         return
 
+    # Drain stderr on a background thread so it doesn't block stdout.
+    stderr_lines: list[str] = []
+
+    def _read_stderr() -> None:
+        assert proc.stderr is not None
+        for line in proc.stderr:
+            stripped = line.rstrip("\n")
+            if stripped:
+                stderr_lines.append(stripped)
+
+    stderr_thread = threading.Thread(target=_read_stderr, daemon=True)
+    stderr_thread.start()
+
     assert proc.stdout is not None
     for raw_line in proc.stdout:
         parser(raw_line.rstrip("\n"), print_fn)
 
     proc.wait()
-    if proc.returncode != 0:
-        assert proc.stderr is not None
-        err = proc.stderr.read().strip()
-        if err:
-            print_fn(f"[exit {proc.returncode}] {err[:300]}")
+    stderr_thread.join(timeout=2)
+
+    # Surface any stderr — auth errors land here for Claude Code -p mode.
+    for line in stderr_lines:
+        if "not logged in" in line.lower() or "please run /login" in line.lower():
+            print_fn(
+                f"[Claude Code: not authenticated for subprocess mode.]\n"
+                "Claude Code's interactive login doesn't carry into background processes.\n"
+                "Fix: open a fresh terminal (not this hub) and run:\n"
+                "  setx ANTHROPIC_API_KEY \"sk-ant-...\"\n"
+                "Get a key at: console.anthropic.com  →  API Keys\n"
+                "Then restart the hub — it will pick up the key automatically."
+            )
+        elif proc.returncode != 0:
+            print_fn(f"[stderr] {line[:300]}")
 
 
 # ---------------------------------------------------------------------------

@@ -10,7 +10,7 @@ from typing import Any, Callable
 
 from .ai_provider import TOOLS, AIProvider, AssistantTurn, dispatch_tool_call
 from .providers.provider_pool import ProviderPool, ProviderExhaustedError
-from .relay import RelaySession, route_and_dispatch
+from .relay import CLAUDE_EXE, RelaySession, route_and_dispatch
 
 DEFAULT_HISTORY_PATH = Path(__file__).resolve().parent.parent / "data" / "conversation.json"
 
@@ -218,6 +218,16 @@ def run_chat_loop(
         f"Type a message, 'exit' to quit.{switch_hint}"
     )
     print_fn("  Routing: Claude Code | Codex | HomeMind | internal (auto-detected per message)")
+
+    # Warn early if Claude Code relay will fail due to missing API key.
+    import os as _os
+    if CLAUDE_EXE is not None and not _os.environ.get("ANTHROPIC_API_KEY"):
+        print_fn(
+            "  NOTE: Claude Code found but ANTHROPIC_API_KEY is not set.\n"
+            "  Claude Code relay requires an API key when run as a subprocess.\n"
+            "  To fix: open a terminal and run  setx ANTHROPIC_API_KEY \"sk-ant-...\"\n"
+            "  Then restart this hub. Get a key at console.anthropic.com → API Keys."
+        )
 
     while True:
         try:
