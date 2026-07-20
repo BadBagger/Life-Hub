@@ -228,9 +228,17 @@ def _focus_and_click_input(win, *, print_fn: Callable[[str], None]) -> bool:
     return True
 
 
-def _paste_message(message: str) -> None:
-    """Put message on clipboard and paste it into the focused input."""
-    import pyperclip, pyautogui
+def _paste_message(message: str, win) -> None:
+    """
+    Put message on clipboard, paste it into the Claude input, and submit.
+
+    We re-focus the window immediately before sending to prevent focus loss
+    between the click (in _focus_and_click_input) and the key sequence here.
+    The entire Ctrl+V + Enter sequence is sent via pywinauto's keyboard module
+    so the OS dispatches it as one coherent burst to the same focused window.
+    """
+    import pyperclip
+    from pywinauto import keyboard
 
     saved = ""
     try:
@@ -240,9 +248,18 @@ def _paste_message(message: str) -> None:
 
     pyperclip.copy(message)
     time.sleep(0.2)
-    pyautogui.hotkey("ctrl", "v")
-    time.sleep(0.25)
-    pyautogui.press("enter")
+
+    # Re-assert focus so the key sequence goes to the right window.
+    try:
+        win.set_focus()
+    except Exception:
+        pass
+    time.sleep(0.15)
+
+    # ^v = Ctrl+V (paste);  {ENTER} = submit.  pause= sets inter-key delay.
+    keyboard.send_keys("^v", pause=0.05)
+    time.sleep(0.3)
+    keyboard.send_keys("{ENTER}", pause=0.05)
 
     try:
         time.sleep(0.1)
@@ -263,13 +280,27 @@ def _wait_for_response(
     Wait until new text appears in the window AND stabilises.
     Returns only the chunks that weren't there before sending.
     """
+    def _meaningful(chunks: list[str]) -> list[str]:
+        """Filter out trivial UI noise (timestamps, short labels) that can drift
+        between polls and cause false-positive 'new content' detections."""
+        import re
+        _NOISE_RE = re.compile(
+            r"^\s*(\d+\s+(second|minute|hour|day)s?\s+ago"
+            r"|\d{1,2}:\d{2}\s*(am|pm)?"
+            r"|just now"
+            r"|typing\.{0,3}"
+            r")\s*$",
+            re.IGNORECASE,
+        )
+        return [c for c in chunks if len(c) > 30 and not _NOISE_RE.match(c)]
+
     # Phase 1 — wait for ANY new content to appear (response starts).
     print_fn("[Claude] Waiting for response to start...")
     deadline_start = time.time() + _GROWTH_TIMEOUT
     while time.time() < deadline_start:
         time.sleep(_STREAM_POLL)
         current = _snapshot_chunks(win)
-        new = [c for c in current if c not in before_set]
+        new = _meaningful([c for c in current if c not in before_set])
         if new:
             break
     else:
@@ -285,7 +316,7 @@ def _wait_for_response(
     while time.time() < deadline_done:
         time.sleep(_STREAM_POLL)
         current = _snapshot_chunks(win)
-        new = [c for c in current if c not in before_set]
+        new = _meaningful([c for c in current if c not in before_set])
         if new == last_new:
             stable_count += 1
             if stable_count >= _STABLE_NEEDED:
@@ -357,7 +388,7 @@ def send_and_receive(
     # Click the input and send.
     _focus_and_click_input(win, print_fn=print_fn)
     print_fn("[Claude] Pasting message...")
-    _paste_message(message)
+    _paste_message(message, win)
 
     # Wait for and extract the response.
     response = _wait_for_response(win, before_set, print_fn=print_fn)
