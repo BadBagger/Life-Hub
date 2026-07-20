@@ -13,6 +13,23 @@ from . import db
 DEFAULT_DATABASE = Path(__file__).resolve().parent.parent / "data" / "lifehub.db"
 
 
+def command_chat(args: argparse.Namespace) -> int:
+    from .chat import run_chat_loop
+    from .providers.openai_provider import OpenAIProvider, OpenAIProviderError
+
+    try:
+        provider = OpenAIProvider()
+    except OpenAIProviderError as exc:
+        print(f"Can't start chat: {exc}", file=sys.stderr)
+        return 1
+    connection = _connect(args)
+    try:
+        run_chat_loop(connection, provider)
+    finally:
+        connection.close()
+    return 0
+
+
 def _print(payload: Any) -> None:
     print(json.dumps(payload, indent=2, default=str))
 
@@ -209,6 +226,11 @@ def build_parser() -> argparse.ArgumentParser:
     briefing = subparsers.add_parser("briefing", help="Summarize what needs attention soon.")
     briefing.add_argument("--horizon-days", type=int, default=3)
     briefing.set_defaults(handler=command_briefing)
+
+    chat = subparsers.add_parser(
+        "chat", help="Talk to the life hub in plain English (requires OPENAI_API_KEY)."
+    )
+    chat.set_defaults(handler=command_chat)
 
     return parser
 

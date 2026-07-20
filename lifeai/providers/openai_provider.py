@@ -1,0 +1,66 @@
+"""OpenAI-backed AIProvider. Requires the `openai` package and an API key.
+
+The key is read from the OPENAI_API_KEY environment variable only -- never
+pass it as a CLI argument or paste it into a chat session with any
+assistant. Set it in your own terminal before running `lifeai chat`:
+
+    $env:OPENAI_API_KEY = "sk-..."   # current PowerShell session only
+    setx OPENAI_API_KEY "sk-..."     # persists for future sessions
+
+Model is configurable via OPENAI_MODEL (default below); OpenAI's model
+lineup changes over time, so check your account's current model list
+rather than assuming the default here is still current/optimal.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from typing import Any
+
+from ..ai_provider import AssistantTurn, ToolCall
+
+DEFAULT_MODEL = "gpt-4o-mini"
+
+
+class OpenAIProviderError(RuntimeError):
+    """Raised when the OpenAI provider is misconfigured or a call fails."""
+
+
+class OpenAIProvider:
+    def __init__(self, *, api_key: str | None = None, model: str | None = None) -> None:
+        try:
+            from openai import OpenAI
+        except ImportError as exc:
+            raise OpenAIProviderError(
+                "the 'openai' package is not installed; run `pip install openai`"
+            ) from exc
+        key = api_key or os.environ.get("OPENAI_API_KEY")
+        if not key:
+            raise OpenAIProviderError(
+                "OPENAI_API_KEY is not set; set it as an environment variable "
+                "in your own terminal (never paste it into a chat session)"
+            )
+        self._client = OpenAI(api_key=key)
+        self.model = model or os.environ.get("OPENAI_MODEL", DEFAULT_MODEL)
+
+    def get_completion(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+    ) -> AssistantTurn:
+        response = self._client.chat.completions.create(
+            model=self.model,
+            messages=messages,
+            tools=tools,
+            tool_choice="auto",
+        )
+        message = response.choices[0].message
+        tool_calls = []
+        for call in message.tool_calls or []:
+            try:
+                arguments = json.loads(call.function.arguments or "{}")
+            except json.JSONDecodeError:
+                arguments = {}
+            tool_calls.append(ToolCall(id=call.id, name=call.function.name, arguments=arguments))
+        return AssistantTurn(content=message.content, tool_calls=tool_calls)

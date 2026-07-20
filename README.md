@@ -8,14 +8,15 @@ safety rules that don't belong here).
 
 ## Status
 
-**v0 — manual-entry MVP.** No integration with any Android app yet. We don't
-yet know whether the fridge-tracking, cleaning-tracking, or workday-planner
-apps expose any data outside themselves (API, export, IFTTT/Tasker support).
-Until that's confirmed, this tracks the same information locally via a small
-CLI, so it's useful today and gives the AI something real to reason over. When
-we know what those apps actually support, we add adapters that import into
-the same tables instead of manual entry — the data model shouldn't need to
-change much.
+**v0.2 — conversational, still no app integration.** The priority right now is
+the assistant experience itself (talk to it, get an answer, have it act on
+what you said) rather than automating data entry from other apps — that
+comes after. No integration with any Android app yet; we don't yet know
+whether the fridge-tracking, cleaning-tracking, or workday-planner apps
+expose any data outside themselves (API, export, IFTTT/Tasker support). Until
+that's confirmed, everything is tracked locally via CLI/chat, so it's useful
+today. When we know what those apps actually support, we add adapters that
+import into the same tables — the data model shouldn't need to change much.
 
 ## Why local-first
 
@@ -48,10 +49,41 @@ python -m lifeai work done ITEM_ID
 python -m lifeai briefing
 ```
 
-`briefing` is the actual point of this: one command that pulls food expiring
-soon, cleaning that's overdue, and work items due soon into a single plain-
-English summary — the seed of "ask it what needs attention today" instead of
-checking three apps separately.
+`briefing` is the seed of "ask it what needs attention today" instead of
+checking three apps separately — and now there's an actual conversation on
+top of it:
+
+```powershell
+pip install -e .
+
+# One-time: set your OpenAI API key as an environment variable.
+# Never paste the raw key into a chat session with any AI assistant --
+# type it directly into your own terminal.
+$env:OPENAI_API_KEY = "sk-..."       # current PowerShell session only
+setx OPENAI_API_KEY "sk-..."         # persists across sessions
+
+python -m lifeai chat
+```
+
+Then just talk to it: "add milk to the fridge, expires Friday," "what's
+expiring soon," "mark vacuuming done," "what's on my plate this week." It
+calls the same `fridge`/`clean`/`work`/`briefing` functions the CLI commands
+above use — chat and CLI both operate on the exact same data.
+
+## Architecture: provider-agnostic by design
+
+`lifeai/ai_provider.py` defines an `AIProvider` protocol (one method:
+`get_completion(messages, tools) -> AssistantTurn`) and the tool schemas/
+dispatch logic, independent of any specific AI backend. `lifeai/chat.py` (the
+conversation loop) only talks to that interface. `lifeai/providers/` holds
+backend implementations — `openai_provider.py` today; a local Ollama or
+Claude-API provider can be added later as a new module implementing the same
+protocol, with no changes needed to the chat loop or tool definitions.
+
+Model is configurable via `OPENAI_MODEL` (defaults to `gpt-4o-mini` in
+`providers/openai_provider.py`) — OpenAI's model lineup changes over time, so
+check your account's current models rather than assuming that default is
+still current.
 
 ## Next steps
 
@@ -62,10 +94,14 @@ checking three apps separately.
 2. Depending on what's available: either a scheduled import job (if an app
    exports data somewhere reachable) or keep manual entry for that source.
 3. A local dashboard (same stdlib-`http.server` pattern as HomeMind, no new
-   dependency) for viewing the briefing on a phone.
-4. A natural-language layer on top (local Ollama model, already set up on
-   this machine for HomeMind, or an API-based assistant) so you can ask
-   things like "what's expiring this week" instead of running CLI commands.
+   dependency) for viewing the briefing on a phone, and eventually a phone-
+   reachable version of chat itself over Tailscale.
+4. Conversation memory across sessions (today's chat history is in-memory
+   only, per run) — a lightweight persisted transcript, once the core
+   experience feels right.
+5. A second provider (local Ollama, already set up on this machine for
+   HomeMind, or Claude) for private/offline/cheap fallback, using the same
+   `AIProvider` protocol.
 
 ## Design notes
 
