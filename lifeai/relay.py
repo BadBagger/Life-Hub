@@ -249,6 +249,7 @@ def _run_claude_code(
     cmd = [
         str(exe),
         "-p",
+        "--verbose",
         "--output-format", "stream-json",
         *resume_args,
         message,
