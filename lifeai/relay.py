@@ -1,0 +1,398 @@
+"""Session-based relay: route chat messages to Claude Code CLI, Codex CLI,
+HomeMind, or the internal life-hub tools.
+
+How routing works
+-----------------
+Every message is classified into one of five destinations:
+
+  internal    -- fridge / cleaning / work / briefing (handled by existing tools)
+  homemind    -- leads, outreach, website, agency work (HomeMind CLI)
+  claude_code -- general coding, scripts, Python, automation, web dev
+  codex       -- phone / Android / iOS / React Native / Flutter / mobile
+
+Routing is sticky: once a backend session is active, subsequent messages go
+to the same backend unless the router detects a clear switch signal ("stop
+session", "switch to claude", explicit internal keywords, etc.).
+
+Backend invocation
+------------------
+Both CLIs run as subprocesses with JSON/JSONL streaming output so results
+flow back into the hub window without opening a separate terminal.
+
+  Claude Code: claude.exe -p --output-format stream-json [--session-id / --resume] "prompt"
+  Codex:       npx @openai/codex exec [--json] "prompt"
+               npx @openai/codex exec resume <id> --json "prompt"
+  HomeMind:    python -m homemind <command>
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+# ---------------------------------------------------------------------------
+# Paths
+# ---------------------------------------------------------------------------
+
+CLAUDE_EXE = Path(
+    r"C:\Users\KyleB\AppData\Roaming\Claude\claude-code\2.1.215\claude.exe"
+)
+HOMEMIND_ROOT = Path(
+    r"C:\Users\KyleB\Documents\Codex\2026-07-16\system-prompt-homemind-web-improvement-agency"
+)
+
+# ---------------------------------------------------------------------------
+# Routing patterns
+# ---------------------------------------------------------------------------
+
+_INTERNAL_RE = re.compile(
+    r"\b(fridge|pantry|milk|eggs|expires?|expir|food|groceri|cleaning|vacuum|mop|"
+    r"sweep|dust|laundry|trash|dishes|clean|briefing|what'?s? due|overdue|"
+    r"work item|task|todo|to-?do|schedule|remind)\b",
+    re.IGNORECASE,
+)
+
+_HOMEMIND_RE = re.compile(
+    r"\b(lead|outreach|pitch|prospect|starter site|website pitch|candler|arden|"
+    r"agency|smithware|homemind|acquisition|email.?ready|campaign|finding|audit)\b",
+    re.IGNORECASE,
+)
+
+_CODEX_RE = re.compile(
+    r"\b(android|ios|iphone|mobile app|phone app|react.?native|flutter|"
+    r"swift(?:ui)?|kotlin|expo|apk|playstore|app.?store|native app)\b",
+    re.IGNORECASE,
+)
+
+_CLAUDE_CODE_RE = re.compile(
+    r"\b(code|script|python|automat|function|class|bug|fix|refactor|build|"
+    r"deploy|web|html|css|javascript|typescript|api|server|database|sql|"
+    r"git|repo|file|folder|terminal|bash|powershell|install|package|test|"
+    r"debug|error|implement|feature|project)\b",
+    re.IGNORECASE,
+)
+
+_STOP_RE = re.compile(
+    r"\b(stop session|end session|go back|switch to internal|switch to home|"
+    r"cancel session|reset)\b",
+    re.IGNORECASE,
+)
+
+_SWITCH_CLAUDE_RE = re.compile(
+    r"\b(switch to claude|use claude|claude code please|ask claude)\b",
+    re.IGNORECASE,
+)
+
+_SWITCH_CODEX_RE = re.compile(
+    r"\b(switch to codex|use codex|open codex|ask codex|codex please)\b",
+    re.IGNORECASE,
+)
+
+_SWITCH_HOMEMIND_RE = re.compile(
+    r"\b(switch to homemind|use homemind|ask homemind|open homemind)\b",
+    re.IGNORECASE,
+)
+
+
+def _classify(message: str, current: str | None) -> str:
+    """Return destination: 'internal', 'homemind', 'claude_code', or 'codex'."""
+    if _STOP_RE.search(message):
+        return "internal"
+    if _SWITCH_CLAUDE_RE.search(message):
+        return "claude_code"
+    if _SWITCH_CODEX_RE.search(message):
+        return "codex"
+    if _SWITCH_HOMEMIND_RE.search(message):
+        return "homemind"
+
+    # Strong explicit match wins regardless of current session.
+    if _CODEX_RE.search(message):
+        return "codex"
+    if _HOMEMIND_RE.search(message):
+        return "homemind"
+    if _INTERNAL_RE.search(message):
+        return "internal"
+
+    # Sticky: keep current session alive if no explicit switch signal.
+    if current in {"claude_code", "codex", "homemind"}:
+        return current
+
+    # Default new sessions to Claude Code for general coding; internal otherwise.
+    if _CLAUDE_CODE_RE.search(message):
+        return "claude_code"
+    return "internal"
+
+
+# ---------------------------------------------------------------------------
+# Session state
+# ---------------------------------------------------------------------------
+
+@dataclass
+class RelaySession:
+    backend: str = "internal"          # current destination
+    claude_session_id: str = ""        # UUID used with --session-id / --resume
+    codex_session_id: str = ""         # Codex session UUID from JSONL events
+    work_dir: Path = field(default_factory=Path.cwd)
+
+
+# ---------------------------------------------------------------------------
+# Backend: Claude Code CLI
+# ---------------------------------------------------------------------------
+
+def _run_claude_code(
+    message: str,
+    session: RelaySession,
+    *,
+    print_fn: Callable[[str], None],
+) -> None:
+    """Send a message to Claude Code CLI and stream the response."""
+    if not CLAUDE_EXE.is_file():
+        print_fn(f"[Claude Code not found at {CLAUDE_EXE}]")
+        return
+
+    if not session.claude_session_id:
+        session.claude_session_id = str(uuid.uuid4())
+        resume_args: list[str] = ["--session-id", session.claude_session_id]
+    else:
+        resume_args = ["--resume", session.claude_session_id]
+
+    cmd = [
+        str(CLAUDE_EXE),
+        "-p",
+        "--output-format", "stream-json",
+        *resume_args,
+        message,
+    ]
+
+    print_fn(f"[Claude Code | session {session.claude_session_id[:8]}...]")
+    _stream_subprocess(cmd, cwd=session.work_dir, print_fn=print_fn, parser=_parse_claude_json)
+
+
+def _parse_claude_json(line: str, print_fn: Callable[[str], None]) -> None:
+    """Extract assistant text from a Claude Code stream-json event line."""
+    try:
+        event = json.loads(line)
+    except json.JSONDecodeError:
+        return
+    if event.get("type") == "assistant":
+        message = event.get("message", {})
+        for block in message.get("content", []):
+            if block.get("type") == "text" and block.get("text"):
+                print_fn(block["text"])
+    elif event.get("type") == "result" and event.get("is_error"):
+        print_fn(f"[Claude Code error: {event.get('result', 'unknown')}]")
+
+
+# ---------------------------------------------------------------------------
+# Backend: OpenAI Codex CLI
+# ---------------------------------------------------------------------------
+
+def _run_codex(
+    message: str,
+    session: RelaySession,
+    *,
+    print_fn: Callable[[str], None],
+) -> None:
+    """Send a message to the Codex CLI and stream the response."""
+    if not session.codex_session_id:
+        cmd = ["npx", "--yes", "@openai/codex", "exec", "--json", message]
+        print_fn("[Codex | starting new session...]")
+    else:
+        cmd = [
+            "npx", "--yes", "@openai/codex",
+            "exec", "resume", session.codex_session_id,
+            "--json", message,
+        ]
+        print_fn(f"[Codex | session {session.codex_session_id[:8]}...]")
+
+    captured_id: list[str] = []
+
+    def _parser(line: str, pf: Callable[[str], None]) -> None:
+        _parse_codex_jsonl(line, pf, captured_id)
+
+    _stream_subprocess(cmd, cwd=session.work_dir, print_fn=print_fn, parser=_parser)
+
+    if captured_id and not session.codex_session_id:
+        session.codex_session_id = captured_id[0]
+        print_fn(f"[Codex session started: {session.codex_session_id[:8]}...]")
+
+
+def _parse_codex_jsonl(
+    line: str,
+    print_fn: Callable[[str], None],
+    captured_id: list[str],
+) -> None:
+    """Extract assistant text and session ID from a Codex JSONL event line."""
+    try:
+        event = json.loads(line)
+    except json.JSONDecodeError:
+        # Non-JSON lines (startup messages, etc.) — print as-is if non-empty.
+        stripped = line.strip()
+        if stripped and not stripped.startswith("\x1b"):
+            print_fn(stripped)
+        return
+
+    event_type = event.get("type", "")
+
+    # Capture session ID from any event that carries it.
+    sid = event.get("session_id") or event.get("id") or ""
+    if sid and not captured_id and len(sid) > 8:
+        captured_id.append(sid)
+
+    if event_type == "message":
+        role = event.get("role", "")
+        content = event.get("content", "")
+        if role == "assistant" and content:
+            if isinstance(content, str):
+                print_fn(content)
+            elif isinstance(content, list):
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") == "text":
+                        print_fn(block.get("text", ""))
+    elif event_type in {"agent_message", "output"}:
+        text = event.get("text") or event.get("content") or ""
+        if text:
+            print_fn(str(text))
+    elif event_type == "error":
+        print_fn(f"[Codex error: {event.get('message', line)}]")
+
+
+# ---------------------------------------------------------------------------
+# Backend: HomeMind CLI
+# ---------------------------------------------------------------------------
+
+_HOMEMIND_CMD_MAP: list[tuple[re.Pattern[str], list[str]]] = [
+    (re.compile(r"\b(status|how.?is|health|doctor)\b", re.I), ["status"]),
+    (re.compile(r"\b(email.?ready|who.?can.?email|ready to contact)\b", re.I), ["acquisition", "email-ready-leads"]),
+    (re.compile(r"\b(lead|prospect|opportunit|queue|starter.?site)\b", re.I), ["acquisition", "starter-site-queue"]),
+    (re.compile(r"\b(attention|backlog|exception|pending)\b", re.I), ["autonomy", "attention"]),
+    (re.compile(r"\b(briefing|plan|today|what.?next)\b", re.I), ["autonomy", "plan"]),
+    (re.compile(r"\b(finding|audit)\b", re.I), ["finding", "queue"]),
+    (re.compile(r"\b(idea|ideas)\b", re.I), ["idea", "list"]),
+    (re.compile(r"\b(usage|activity)\b", re.I), ["usage", "activity"]),
+]
+
+
+def _run_homemind(
+    message: str,
+    session: RelaySession,
+    *,
+    print_fn: Callable[[str], None],
+) -> None:
+    """Map a natural-language message to a HomeMind CLI command and run it."""
+    args: list[str] | None = None
+    for pattern, cmd_args in _HOMEMIND_CMD_MAP:
+        if pattern.search(message):
+            args = cmd_args
+            break
+
+    if args is None:
+        print_fn(
+            "[HomeMind] I'm not sure which HomeMind command that maps to. "
+            "Try asking about leads, status, attention items, findings, ideas, or usage."
+        )
+        return
+
+    cmd = [sys.executable, "-m", "homemind", *args]
+    print_fn(f"[HomeMind] Running: homemind {' '.join(args)}")
+    _stream_subprocess(cmd, cwd=HOMEMIND_ROOT, print_fn=print_fn, parser=_parse_homemind)
+
+
+def _parse_homemind(line: str, print_fn: Callable[[str], None]) -> None:
+    """Pretty-print HomeMind JSON output."""
+    try:
+        data = json.loads(line)
+        print_fn(json.dumps(data, indent=2))
+    except json.JSONDecodeError:
+        if line.strip():
+            print_fn(line)
+
+
+# ---------------------------------------------------------------------------
+# Subprocess runner
+# ---------------------------------------------------------------------------
+
+def _stream_subprocess(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    print_fn: Callable[[str], None],
+    parser: Callable[[str, Callable[[str], None]], None],
+) -> None:
+    """Run cmd, stream stdout line by line through parser, print stderr on error."""
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=str(cwd),
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except FileNotFoundError as exc:
+        print_fn(f"[Could not launch {cmd[0]}: {exc}]")
+        return
+    except OSError as exc:
+        print_fn(f"[Launch error: {exc}]")
+        return
+
+    assert proc.stdout is not None
+    for raw_line in proc.stdout:
+        parser(raw_line.rstrip("\n"), print_fn)
+
+    proc.wait()
+    if proc.returncode != 0:
+        assert proc.stderr is not None
+        err = proc.stderr.read().strip()
+        if err:
+            print_fn(f"[exit {proc.returncode}] {err[:300]}")
+
+
+# ---------------------------------------------------------------------------
+# Public API
+# ---------------------------------------------------------------------------
+
+def route_and_dispatch(
+    message: str,
+    session: RelaySession,
+    *,
+    print_fn: Callable[[str], None],
+) -> bool:
+    """Classify message, dispatch to the right backend, update session state.
+
+    Returns True if the message was handled by an external backend (caller
+    should NOT also run it through the internal AI provider), False if the
+    message should be handled internally.
+    """
+    destination = _classify(message, session.backend)
+
+    if destination == "internal":
+        if session.backend != "internal":
+            print_fn(f"[Leaving {session.backend} session — back to life hub]")
+        session.backend = "internal"
+        return False
+
+    if destination != session.backend:
+        session.backend = destination
+        labels = {
+            "claude_code": "Claude Code",
+            "codex": "Codex",
+            "homemind": "HomeMind",
+        }
+        print_fn(f"[Routing to {labels.get(destination, destination)}]")
+
+    if destination == "claude_code":
+        _run_claude_code(message, session, print_fn=print_fn)
+    elif destination == "codex":
+        _run_codex(message, session, print_fn=print_fn)
+    elif destination == "homemind":
+        _run_homemind(message, session, print_fn=print_fn)
+
+    return True

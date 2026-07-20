@@ -10,6 +10,7 @@ from typing import Any, Callable
 
 from .ai_provider import TOOLS, AIProvider, AssistantTurn, dispatch_tool_call
 from .providers.provider_pool import ProviderPool, ProviderExhaustedError
+from .relay import RelaySession, route_and_dispatch
 
 DEFAULT_HISTORY_PATH = Path(__file__).resolve().parent.parent / "data" / "conversation.json"
 
@@ -188,6 +189,7 @@ def run_chat_loop(
     print_fn: Callable[[str], None] = print,
     history_path: Path | None = None,
     fresh: bool = False,
+    relay_session: RelaySession | None = None,
 ) -> None:
     """A REPL: type a message, get a reply, `exit`/`quit` to stop.
 
@@ -209,11 +211,13 @@ def run_chat_loop(
 
     pool = provider if isinstance(provider, ProviderPool) else None
     pool_size = pool.count if pool else 1
-    switch_hint = "  /switch to change model" if pool and pool_size > 1 else ""
+    switch_hint = "  /switch to change AI model" if pool and pool_size > 1 else ""
+    relay = relay_session if relay_session is not None else RelaySession()
     print_fn(
         f"Life hub ready [{_provider_label(provider)}].  "
         f"Type a message, 'exit' to quit.{switch_hint}"
     )
+    print_fn("  Routing: Claude Code | Codex | HomeMind | internal (auto-detected per message)")
 
     while True:
         try:
@@ -233,6 +237,10 @@ def run_chat_loop(
             new_label = pool.switch()
             print_fn(f"Switched to {new_label}.")
             continue
+        # Relay check: route to Claude Code, Codex, or HomeMind if appropriate.
+        if route_and_dispatch(user_input, relay, print_fn=print_fn):
+            continue  # handled externally — don't send to internal AI
+
         messages.append({"role": "user", "content": user_input})
         try:
             reply = _run_tool_round(connection, provider, messages)
