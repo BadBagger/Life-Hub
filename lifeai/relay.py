@@ -231,7 +231,20 @@ def _run_claude_code(
     *,
     print_fn: Callable[[str], None],
 ) -> None:
-    """Send a message to Claude Code CLI and stream the response."""
+    """
+    Send a message to Claude Code.
+
+    Strategy:
+    1. If ANTHROPIC_API_KEY is set → use the CLI subprocess (full agentic mode).
+    2. Otherwise → automate the Claude desktop-app window (no API key needed,
+       uses the existing OAuth login from the app).
+    """
+    if not os.environ.get("ANTHROPIC_API_KEY"):
+        from .relay_ui import send_and_receive
+        send_and_receive(message, print_fn=print_fn)
+        return
+
+    # ── subprocess path (requires ANTHROPIC_API_KEY) ─────────────────────────
     exe = CLAUDE_EXE
     if exe is None:
         print_fn(
