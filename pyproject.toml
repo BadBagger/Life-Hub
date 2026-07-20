@@ -13,6 +13,8 @@ dependencies = [
     "pywinauto>=0.6",
     "pyautogui>=0.9",
     "pyperclip>=1.8",
+    "pillow>=10.0",
+    "requests>=2.30",
 ]
 
 [tool.setuptools.packages.find]

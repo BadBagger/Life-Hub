@@ -4,14 +4,42 @@ relay_ui.py — UI-automation relay for the Claude desktop app.
 Controls the Claude Electron window (already logged in) to send messages
 and return responses, with no API key required.
 
-Requires:  pip install pywinauto pyautogui pyperclip
+Input-box targeting uses a local vision model (Ollama, qwen2.5vl:7b) to
+look at a screenshot of the window and report where the chat input is,
+instead of relying on brittle hardcoded pixel offsets or UIA tree lookups.
+
+Requires:  pip install pywinauto pyautogui pyperclip pillow requests
+           Ollama running locally with a vision model pulled (qwen2.5vl:7b)
 """
 
 from __future__ import annotations
 
+import io
 import subprocess
 import time
 from typing import Callable
+
+# pywinauto's UIA backend reports window rectangles in real physical pixels.
+# pyautogui/PIL screenshot+click calls follow the *process's* DPI-awareness
+# setting — if this process isn't marked DPI-aware, Windows silently scales
+# those calls into a virtualized coordinate space that does NOT line up with
+# pywinauto's rect on any display running above 100% scaling. That mismatch
+# is what caused clicks/screenshots to land on the wrong physical pixels
+# entirely (observed: window rect reported as 1950x2175 on a 1920x1080
+# screen). Must be set before any pyautogui/screenshot call is made.
+def _make_dpi_aware() -> None:
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # PROCESS_PER_MONITOR_DPI_AWARE
+    except Exception:
+        try:
+            import ctypes
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+_make_dpi_aware()
 
 # ── constants ────────────────────────────────────────────────────────────────
 
@@ -23,11 +51,16 @@ _STABLE_NEEDED       = 5      # consecutive identical polls = done
 _GROWTH_TIMEOUT      = 30     # seconds to wait for response to START
 _MAX_WAIT            = 150    # total timeout
 
-# How far above the window's bottom edge the chat input bar sits.
-# Measured from a screenshot of the Claude desktop app: the "Type / for
-# commands" placeholder sits with its vertical centre ~55 px above the
-# window's bottom edge (plus taskbar chrome).
-_INPUT_OFFSET_PX     = 55
+# Local vision model used to locate the chat input box in a screenshot.
+_OLLAMA_URL          = "http://localhost:11434/api/generate"
+_VISION_MODEL        = "qwen2.5vl:7b"
+_VISION_TIMEOUT       = 20    # seconds to wait for a vision response
+
+# Fallback: how far above the window's bottom edge the chat input bar sits,
+# used only if the vision model and UIA lookup both fail. Measured directly
+# from a real captured screenshot after fixing the DPI-awareness bug that
+# made earlier pixel measurements (taken pre-fix) unreliable.
+_INPUT_OFFSET_PX     = 210
 
 
 # ── window helpers ────────────────────────────────────────────────────────────
@@ -150,6 +183,113 @@ def _chunks_to_text(chunks: list[str]) -> str:
     return "\n".join(chunks)
 
 
+# ── vision-based input locating ─────────────────────────────────────────────
+
+def _screenshot_window(win):
+    """Return a PIL Image of just the Claude window's client area, or None."""
+    try:
+        import pyautogui
+        r = win.rectangle()
+        width = r.right - r.left
+        height = r.bottom - r.top
+        if width <= 0 or height <= 0:
+            return None
+        return pyautogui.screenshot(region=(r.left, r.top, width, height))
+    except Exception:
+        return None
+
+
+_VISION_MAX_DIM = 1024   # downscale before sending — keeps prompt within Ollama's context
+
+
+def _locate_input_via_vision(win, *, print_fn: Callable[[str], None]):
+    """
+    Ask a local vision model (Ollama / qwen2.5vl) where the chat input box is
+    in a screenshot of the Claude window. Returns (x, y) in SCREEN coordinates,
+    or None if the model/server isn't available or gives an unusable answer.
+    """
+    import base64
+    import json as _json
+    import re as _re
+
+    img = _screenshot_window(win)
+    if img is None:
+        return None
+
+    try:
+        import requests
+    except Exception:
+        return None
+
+    orig_w, orig_h = img.size
+
+    # Downscale — a full 1950x2175 screenshot alone runs past Ollama's
+    # default 4096-token context once the prompt is added (measured: 4112
+    # tokens for the unscaled image). Track the scale factor so the model's
+    # answer (in resized-image pixels) can be mapped back to real coordinates.
+    scale = min(1.0, _VISION_MAX_DIM / max(orig_w, orig_h))
+    if scale < 1.0:
+        send_img = img.resize((int(orig_w * scale), int(orig_h * scale)))
+    else:
+        send_img = img
+    send_w, send_h = send_img.size
+
+    buf = io.BytesIO()
+    send_img.save(buf, format="PNG")
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+    prompt = (
+        "This is a screenshot of the Claude desktop chat app. Find the message "
+        "input box at the bottom of the window (the text field where the user "
+        "types their message, usually showing placeholder text like "
+        "'Reply to Claude...' or 'Type / for commands'). "
+        f"The image is {send_w}x{send_h} pixels. "
+        "Respond with ONLY a JSON object of the pixel coordinates of the "
+        "CENTER of that input box, nothing else: {\"x\": <int>, \"y\": <int>}"
+    )
+
+    try:
+        resp = requests.post(
+            _OLLAMA_URL,
+            json={
+                "model": _VISION_MODEL,
+                "prompt": prompt,
+                "images": [b64],
+                "stream": False,
+                "options": {"temperature": 0, "num_ctx": 8192},
+            },
+            timeout=_VISION_TIMEOUT,
+        )
+        resp.raise_for_status()
+        raw = resp.json().get("response", "")
+    except Exception as exc:
+        print_fn(f"[Claude] Vision locate failed ({exc}); falling back.")
+        return None
+
+    match = _re.search(r"\{[^{}]*\}", raw)
+    if not match:
+        print_fn(f"[Claude] Vision gave no usable coordinates: {raw[:120]!r}")
+        return None
+    try:
+        data = _json.loads(match.group(0))
+        x, y = int(data["x"]), int(data["y"])
+    except Exception:
+        return None
+
+    if not (0 <= x <= send_w and 0 <= y <= send_h):
+        return None
+
+    # Map back from resized-image pixels to real window-relative pixels.
+    orig_x = x / scale
+    orig_y = y / scale
+
+    r = win.rectangle()
+    screen_x = r.left + int(orig_x)
+    screen_y = r.top + int(orig_y)
+    print_fn(f"[Claude] Vision located input at ({screen_x}, {screen_y})")
+    return (screen_x, screen_y)
+
+
 # ── input / send ──────────────────────────────────────────────────────────────
 
 def _find_input_control(win):
@@ -191,8 +331,11 @@ def _focus_and_click_input(win, *, print_fn: Callable[[str], None]) -> bool:
 
     Strategy:
     1. Bring the window to the foreground.
-    2. Try UIA to locate the actual input control and click its centre.
-    3. Fall back to clicking at _INPUT_OFFSET_PX above the window bottom.
+    2. Ask a local vision model (qwen2.5vl via Ollama) to look at a screenshot
+       and report where the input box is — this generalizes across window
+       sizes/positions/layout changes far better than fixed offsets.
+    3. Fall back to UIA to locate the actual input control and click its centre.
+    4. Fall back to clicking at _INPUT_OFFSET_PX above the window bottom.
     """
     import pyautogui
 
@@ -204,7 +347,14 @@ def _focus_and_click_input(win, *, print_fn: Callable[[str], None]) -> bool:
         pass
     time.sleep(0.5)
 
-    # ── attempt 1: UIA-located input control ──────────────────────────────
+    # ── attempt 1: vision-located input box ───────────────────────────────
+    vision_point = _locate_input_via_vision(win, print_fn=print_fn)
+    if vision_point:
+        pyautogui.click(*vision_point)
+        time.sleep(0.3)
+        return True
+
+    # ── attempt 2: UIA-located input control ──────────────────────────────
     ctrl = _find_input_control(win)
     if ctrl:
         try:
@@ -218,7 +368,7 @@ def _focus_and_click_input(win, *, print_fn: Callable[[str], None]) -> bool:
         except Exception:
             pass
 
-    # ── attempt 2: fixed pixel offset from window bottom ─────────────────
+    # ── attempt 3: fixed pixel offset from window bottom ─────────────────
     r = win.rectangle()
     cx = (r.left + r.right) // 2
     cy = r.bottom - _INPUT_OFFSET_PX
@@ -232,13 +382,13 @@ def _paste_message(message: str, win) -> None:
     """
     Put message on clipboard, paste it into the Claude input, and submit.
 
-    We re-focus the window immediately before sending to prevent focus loss
-    between the click (in _focus_and_click_input) and the key sequence here.
-    The entire Ctrl+V + Enter sequence is sent via pywinauto's keyboard module
-    so the OS dispatches it as one coherent burst to the same focused window.
+    The click in _focus_and_click_input already moved the OS cursor into the
+    input field.  We must NOT call win.set_focus() again here — doing so
+    re-focuses the Electron window frame and blurs the contenteditable input
+    that the click just activated.  Instead we just paste and wait long enough
+    for the paste to register before pressing Enter.
     """
-    import pyperclip
-    from pywinauto import keyboard
+    import pyperclip, pyautogui
 
     saved = ""
     try:
@@ -247,19 +397,10 @@ def _paste_message(message: str, win) -> None:
         pass
 
     pyperclip.copy(message)
-    time.sleep(0.2)
-
-    # Re-assert focus so the key sequence goes to the right window.
-    try:
-        win.set_focus()
-    except Exception:
-        pass
-    time.sleep(0.15)
-
-    # ^v = Ctrl+V (paste);  {ENTER} = submit.  pause= sets inter-key delay.
-    keyboard.send_keys("^v", pause=0.05)
-    time.sleep(0.3)
-    keyboard.send_keys("{ENTER}", pause=0.05)
+    time.sleep(0.25)
+    pyautogui.hotkey("ctrl", "v")
+    time.sleep(0.5)        # give Electron time to accept the paste
+    pyautogui.press("enter")
 
     try:
         time.sleep(0.1)
