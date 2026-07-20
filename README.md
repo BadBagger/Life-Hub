@@ -26,6 +26,18 @@ the dashboard can be made phone-reachable over Tailscale later, the same way
 HomeMind's `/usage` page is (see that repo's `docs/OPERATOR_DASHBOARD.md` for
 the pattern — bind to one specific Tailscale IP, never `0.0.0.0`).
 
+## Launching it
+
+Double-click **`Open Life Hub.cmd`** (or the "Life Hub" shortcut on your
+Desktop) — no terminal typing needed. It sets the window title, changes to
+this folder automatically regardless of where it's launched from, runs the
+chat program, and only pauses to show an error message if something goes
+wrong (e.g. a missing API key) instead of just vanishing.
+
+If you ever move this folder, re-run the desktop-shortcut setup (ask me, or
+see the PowerShell snippet in this repo's git history) since the shortcut
+points at a fixed path.
+
 ## What's here today
 
 ```powershell
