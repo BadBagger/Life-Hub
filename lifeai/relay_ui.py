@@ -15,13 +15,19 @@ from typing import Callable
 
 # ── constants ────────────────────────────────────────────────────────────────
 
-_CLAUDE_APP_ID      = r"Claude_pzs8sxrjxfjjc!Claude"
-_LAUNCH_TIMEOUT     = 25      # seconds to wait after launching
+_CLAUDE_APP_ID       = r"Claude_pzs8sxrjxfjjc!Claude"
+_LAUNCH_TIMEOUT      = 25     # seconds to wait after launching
 _SETTLE_AFTER_LAUNCH = 3.0
-_STREAM_POLL        = 0.7     # seconds between text-stability checks
-_STABLE_NEEDED      = 5       # consecutive identical polls = done
-_GROWTH_TIMEOUT     = 30      # seconds to wait for response to START
-_MAX_WAIT           = 150     # total timeout
+_STREAM_POLL         = 0.7    # seconds between text-stability checks
+_STABLE_NEEDED       = 5      # consecutive identical polls = done
+_GROWTH_TIMEOUT      = 30     # seconds to wait for response to START
+_MAX_WAIT            = 150    # total timeout
+
+# How far above the window's bottom edge the chat input bar sits.
+# Measured from a screenshot of the Claude desktop app: the "Type / for
+# commands" placeholder sits with its vertical centre ~55 px above the
+# window's bottom edge (plus taskbar chrome).
+_INPUT_OFFSET_PX     = 55
 
 
 # ── window helpers ────────────────────────────────────────────────────────────
@@ -146,10 +152,47 @@ def _chunks_to_text(chunks: list[str]) -> str:
 
 # ── input / send ──────────────────────────────────────────────────────────────
 
+def _find_input_control(win):
+    """
+    Try to find the chat input control via UIA.
+
+    The Claude Electron app exposes the contenteditable message input as an
+    Edit or Custom control near the bottom of the window.  We search for any
+    editable control whose centre sits in the bottom 150 px of the window.
+    """
+    try:
+        r = win.rectangle()
+        bottom_zone = r.bottom - 150
+
+        for ctrl_type in ("Edit", "Custom", "Document"):
+            try:
+                for elem in win.descendants(control_type=ctrl_type):
+                    try:
+                        er = elem.rectangle()
+                        # Must be positioned inside the bottom zone and have
+                        # a meaningful width (not an icon or small widget).
+                        if (er.top >= bottom_zone
+                                and er.bottom <= r.bottom + 20
+                                and (er.right - er.left) > 200):
+                            return elem
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return None
+
+
 def _focus_and_click_input(win, *, print_fn: Callable[[str], None]) -> bool:
     """
     Focus the Claude window and click the chat input bar.
-    Returns True if we are reasonably confident the click landed.
+    Returns True when the click has been dispatched.
+
+    Strategy:
+    1. Bring the window to the foreground.
+    2. Try UIA to locate the actual input control and click its centre.
+    3. Fall back to clicking at _INPUT_OFFSET_PX above the window bottom.
     """
     import pyautogui
 
@@ -159,33 +202,30 @@ def _focus_and_click_input(win, *, print_fn: Callable[[str], None]) -> bool:
         win.set_focus()
     except Exception:
         pass
-    time.sleep(0.6)
+    time.sleep(0.5)
 
+    # ── attempt 1: UIA-located input control ──────────────────────────────
+    ctrl = _find_input_control(win)
+    if ctrl:
+        try:
+            cr = ctrl.rectangle()
+            cx = (cr.left + cr.right) // 2
+            cy = (cr.top + cr.bottom) // 2
+            pyautogui.click(cx, cy)
+            time.sleep(0.3)
+            print_fn(f"[Claude] Clicked input via UIA control at ({cx}, {cy})")
+            return True
+        except Exception:
+            pass
+
+    # ── attempt 2: fixed pixel offset from window bottom ─────────────────
     r = win.rectangle()
     cx = (r.left + r.right) // 2
-
-    # The input bar in the Claude app sits ~40-50 px above the window bottom.
-    # Try several offsets and stop once one of them puts the keyboard focus
-    # into an editable area (we verify by typing a space and deleting it).
-    for offset in (45, 60, 35, 75):
-        cy = r.bottom - offset
-        pyautogui.click(cx, cy)
-        time.sleep(0.35)
-
-        # Quick focus check: type a space then immediately delete it.
-        # If an input field captured it we'll see the cursor; if nothing
-        # happened we just move on to the next offset.
-        pyautogui.press("space")
-        time.sleep(0.1)
-        pyautogui.press("backspace")
-        time.sleep(0.1)
-
-        # We can't easily verify from outside, but give the best-guess
-        # offset the benefit of the doubt after the first try.
-        print_fn(f"[Claude] Clicked input area (offset -{offset}px from bottom)")
-        return True
-
-    return False
+    cy = r.bottom - _INPUT_OFFSET_PX
+    pyautogui.click(cx, cy)
+    time.sleep(0.3)
+    print_fn(f"[Claude] Clicked input at pixel fallback ({cx}, {cy}), -{_INPUT_OFFSET_PX}px from bottom")
+    return True
 
 
 def _paste_message(message: str) -> None:
@@ -199,9 +239,9 @@ def _paste_message(message: str) -> None:
         pass
 
     pyperclip.copy(message)
-    time.sleep(0.15)
-    pyautogui.hotkey("ctrl", "v")
     time.sleep(0.2)
+    pyautogui.hotkey("ctrl", "v")
+    time.sleep(0.25)
     pyautogui.press("enter")
 
     try:
@@ -258,6 +298,31 @@ def _wait_for_response(
     return _chunks_to_text(last_new)
 
 
+# ── diagnostic ────────────────────────────────────────────────────────────────
+
+def dump_controls(win=None) -> None:
+    """Print all UIA controls in the Claude window — useful for debugging clicks."""
+    if win is None:
+        win = _find_window()
+    if win is None:
+        print("Claude window not found.")
+        return
+    wr = win.rectangle()
+    print(f"Window rect: left={wr.left} top={wr.top} right={wr.right} bottom={wr.bottom}")
+    for ctrl in win.descendants():
+        try:
+            cr = ctrl.rectangle()
+            ctype = str(ctrl.element_info.control_type)
+            name = (ctrl.window_text() or "")[:50]
+            aid = ctrl.element_info.automation_id or ""
+            print(
+                f"  [{ctype:10}] aid={aid!r:20} name={name!r:40} "
+                f"rect=({cr.left},{cr.top},{cr.right},{cr.bottom})"
+            )
+        except Exception as exc:
+            print(f"  [error reading control: {exc}]")
+
+
 # ── public entry point ────────────────────────────────────────────────────────
 
 def send_and_receive(
@@ -270,7 +335,7 @@ def send_and_receive(
                if not __import__("importlib").util.find_spec(p)]
     if missing:
         print_fn(
-            f"[Claude UI] Missing: {', '.join(missing)}\n"
+            f"[Claude UI] Missing packages: {', '.join(missing)}\n"
             f"  pip install {' '.join(missing)}"
         )
         return
@@ -291,7 +356,7 @@ def send_and_receive(
 
     # Click the input and send.
     _focus_and_click_input(win, print_fn=print_fn)
-    print_fn(f"[Claude] Pasting message...")
+    print_fn("[Claude] Pasting message...")
     _paste_message(message)
 
     # Wait for and extract the response.
