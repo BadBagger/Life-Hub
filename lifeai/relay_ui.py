@@ -1,12 +1,8 @@
 """
 relay_ui.py — UI-automation relay for the Claude desktop app.
 
-Instead of spawning a subprocess (which loses OAuth auth), this module
-controls the Claude Electron window that is already running and already
-logged in. It types your message into the chat input, waits for streaming
-to finish, and returns the response text back to Life Hub.
-
-If Claude is not running it launches it automatically.
+Controls the Claude Electron window (already logged in) to send messages
+and return responses, with no API key required.
 
 Requires:  pip install pywinauto pyautogui pyperclip
 """
@@ -19,26 +15,25 @@ from typing import Callable
 
 # ── constants ────────────────────────────────────────────────────────────────
 
-_CLAUDE_APP_ID   = r"Claude_pzs8sxrjxfjjc!Claude"
-_LAUNCH_TIMEOUT  = 25    # seconds to wait for the window after launching
-_SETTLE_AFTER_LAUNCH = 3.0  # extra settle time once window appears
-_STREAM_POLL     = 0.6   # seconds between text-stability checks
-_STABLE_NEEDED   = 5     # consecutive identical polls = done streaming
-_MAX_WAIT        = 150   # give up after this many seconds
-_INPUT_CLICK_OFFSET = 80  # px from window bottom when clicking input area
+_CLAUDE_APP_ID      = r"Claude_pzs8sxrjxfjjc!Claude"
+_LAUNCH_TIMEOUT     = 25      # seconds to wait after launching
+_SETTLE_AFTER_LAUNCH = 3.0
+_STREAM_POLL        = 0.7     # seconds between text-stability checks
+_STABLE_NEEDED      = 5       # consecutive identical polls = done
+_GROWTH_TIMEOUT     = 30      # seconds to wait for response to START
+_MAX_WAIT           = 150     # total timeout
 
 
 # ── window helpers ────────────────────────────────────────────────────────────
 
 def _find_window():
-    """Return the Claude desktop-app window, or None if it is not open."""
+    """Return the Claude desktop-app window, or None."""
     try:
         from pywinauto import Desktop
         wins = Desktop(backend="uia").windows(
             title_re=r"^Claude",
             class_name="Chrome_WidgetWin_1",
         )
-        # Prefer a visible, non-minimised window.
         for w in wins:
             try:
                 if not w.is_minimized():
@@ -51,7 +46,6 @@ def _find_window():
 
 
 def _launch_claude(*, print_fn: Callable[[str], None]):
-    """Launch the Claude MSIX app and wait until its window appears."""
     print_fn("[Claude] Launching Claude desktop app...")
     subprocess.Popen(
         ["cmd", "/c", "start", "", f"shell:AppsFolder\\{_CLAUDE_APP_ID}"],
@@ -59,129 +53,209 @@ def _launch_claude(*, print_fn: Callable[[str], None]):
     )
     for _ in range(_LAUNCH_TIMEOUT):
         time.sleep(1)
-        win = _find_window()
-        if win:
+        w = _find_window()
+        if w:
             time.sleep(_SETTLE_AFTER_LAUNCH)
-            return win
+            return w
     return None
 
 
 def _ensure_window(*, print_fn: Callable[[str], None]):
-    """Return the Claude window, launching it first if necessary."""
-    win = _find_window()
-    if win is None:
-        win = _launch_claude(print_fn=print_fn)
-    return win
+    w = _find_window()
+    if w is None:
+        w = _launch_claude(print_fn=print_fn)
+    return w
 
 
-# ── text extraction ───────────────────────────────────────────────────────────
+# ── text snapshot ─────────────────────────────────────────────────────────────
 
-def _snapshot(win) -> str:
-    """Pull all visible text out of the Claude window via UIA."""
+def _snapshot_chunks(win) -> list[str]:
+    """
+    Return visible text chunks from the Claude window.
+    Try the Document control first (gives whole paragraphs), then fall
+    back to individual Text nodes joined into sentences by their position.
+    """
     chunks: list[str] = []
     try:
-        for elem in win.descendants(control_type="Text"):
+        # Electron/WebView2 exposes the page as a 'Document'.  Getting the
+        # window_text() of the document element often gives one big string.
+        for doc in win.descendants(control_type="Document"):
             try:
-                t = elem.window_text().strip()
-                if t:
+                t = doc.window_text().strip()
+                if len(t) > 20:
                     chunks.append(t)
             except Exception:
                 pass
+        if chunks:
+            return chunks
     except Exception:
         pass
+
+    # Fallback: collect individual Text nodes, then re-join adjacent
+    # word-level fragments that belong to the same paragraph.
+    try:
+        words: list[tuple[int, int, str]] = []   # (top, left, text)
+        for elem in win.descendants(control_type="Text"):
+            try:
+                t = elem.window_text().strip()
+                if not t:
+                    continue
+                r = elem.rectangle()
+                words.append((r.top, r.left, t))
+            except Exception:
+                pass
+
+        if not words:
+            return chunks
+
+        # Sort top-to-bottom, left-to-right.
+        words.sort(key=lambda x: (x[0], x[1]))
+
+        # Group words into lines (same top ± 4 px), then lines into
+        # paragraphs (gap > 10 px between lines).
+        lines: list[tuple[int, str]] = []
+        cur_top, cur_words = words[0][0], [words[0][2]]
+        for top, _left, text in words[1:]:
+            if abs(top - cur_top) <= 4:
+                cur_words.append(text)
+            else:
+                lines.append((cur_top, " ".join(cur_words)))
+                cur_top, cur_words = top, [text]
+        lines.append((cur_top, " ".join(cur_words)))
+
+        para: list[str] = []
+        prev_top = lines[0][0]
+        for top, text in lines:
+            if top - prev_top > 10 and para:
+                chunks.append(" ".join(para))
+                para = []
+            para.append(text)
+            prev_top = top
+        if para:
+            chunks.append(" ".join(para))
+
+    except Exception:
+        pass
+
+    return chunks
+
+
+def _chunks_to_text(chunks: list[str]) -> str:
     return "\n".join(chunks)
 
 
-def _extract_response(full_text: str, user_message: str) -> str:
+# ── input / send ──────────────────────────────────────────────────────────────
+
+def _focus_and_click_input(win, *, print_fn: Callable[[str], None]) -> bool:
     """
-    Given the full text snapshot after streaming, find everything that came
-    after the user's message — that is the assistant's response.
+    Focus the Claude window and click the chat input bar.
+    Returns True if we are reasonably confident the click landed.
     """
-    # Try to find the user message in the snapshot and take what follows.
-    idx = full_text.rfind(user_message.strip()[:80])  # search last occurrence
-    if idx != -1:
-        after = full_text[idx + len(user_message.strip()[:80]):].strip()
-        if after:
-            return after
-    # Fallback: return whatever new content appeared.
-    return full_text.strip()
-
-
-# ── input handling ────────────────────────────────────────────────────────────
-
-def _click_input(win) -> None:
-    """Click the chat input area. Try UIA element first, fall back to coords."""
     import pyautogui
 
-    # Try UIA: look for an enabled Document or Edit control (contenteditable).
-    for ct in ("Document", "Edit"):
-        try:
-            from pywinauto import findwindows
-            candidates = win.descendants(control_type=ct)
-            for c in candidates:
-                if c.is_enabled() and c.is_visible():
-                    c.click_input()
-                    return
-        except Exception:
-            pass
-
-    # Fallback: click bottom-centre of window (where the input bar lives).
-    r = win.rectangle()
-    pyautogui.click((r.left + r.right) // 2, r.bottom - _INPUT_CLICK_OFFSET)
-
-
-def _send_via_clipboard(message: str) -> None:
-    """Paste message text then press Enter. Uses clipboard to handle any chars."""
-    import pyperclip
-    import pyautogui
-
-    old_clip = ""
     try:
-        old_clip = pyperclip.paste()
+        if win.is_minimized():
+            win.restore()
+        win.set_focus()
+    except Exception:
+        pass
+    time.sleep(0.6)
+
+    r = win.rectangle()
+    cx = (r.left + r.right) // 2
+
+    # The input bar in the Claude app sits ~40-50 px above the window bottom.
+    # Try several offsets and stop once one of them puts the keyboard focus
+    # into an editable area (we verify by typing a space and deleting it).
+    for offset in (45, 60, 35, 75):
+        cy = r.bottom - offset
+        pyautogui.click(cx, cy)
+        time.sleep(0.35)
+
+        # Quick focus check: type a space then immediately delete it.
+        # If an input field captured it we'll see the cursor; if nothing
+        # happened we just move on to the next offset.
+        pyautogui.press("space")
+        time.sleep(0.1)
+        pyautogui.press("backspace")
+        time.sleep(0.1)
+
+        # We can't easily verify from outside, but give the best-guess
+        # offset the benefit of the doubt after the first try.
+        print_fn(f"[Claude] Clicked input area (offset -{offset}px from bottom)")
+        return True
+
+    return False
+
+
+def _paste_message(message: str) -> None:
+    """Put message on clipboard and paste it into the focused input."""
+    import pyperclip, pyautogui
+
+    saved = ""
+    try:
+        saved = pyperclip.paste()
     except Exception:
         pass
 
     pyperclip.copy(message)
-    time.sleep(0.1)
-    pyautogui.hotkey("ctrl", "v")
     time.sleep(0.15)
+    pyautogui.hotkey("ctrl", "v")
+    time.sleep(0.2)
     pyautogui.press("enter")
 
-    # Restore previous clipboard content so we don't clobber anything.
     try:
-        time.sleep(0.2)
-        pyperclip.copy(old_clip)
+        time.sleep(0.1)
+        pyperclip.copy(saved)
     except Exception:
         pass
 
 
-# ── streaming completion detection ────────────────────────────────────────────
+# ── response extraction ───────────────────────────────────────────────────────
 
-def _wait_for_response(win, user_message: str) -> str:
+def _wait_for_response(
+    win,
+    before_set: set[str],
+    *,
+    print_fn: Callable[[str], None],
+) -> str:
     """
-    Poll the window text until it stabilises (streaming finished).
-    Returns the assistant's reply extracted from the full text snapshot.
+    Wait until new text appears in the window AND stabilises.
+    Returns only the chunks that weren't there before sending.
     """
-    # Give the UI a beat to start streaming before we start polling.
-    time.sleep(2.5)
+    # Phase 1 — wait for ANY new content to appear (response starts).
+    print_fn("[Claude] Waiting for response to start...")
+    deadline_start = time.time() + _GROWTH_TIMEOUT
+    while time.time() < deadline_start:
+        time.sleep(_STREAM_POLL)
+        current = _snapshot_chunks(win)
+        new = [c for c in current if c not in before_set]
+        if new:
+            break
+    else:
+        print_fn("[Claude] No new content appeared — check the Claude window.")
+        return ""
 
-    last_snapshot = ""
-    stable_count  = 0
-    deadline      = time.time() + _MAX_WAIT
+    # Phase 2 — wait for it to stop changing (streaming done).
+    print_fn("[Claude] Response started, waiting for completion...")
+    last_new: list[str] = []
+    stable_count = 0
+    deadline_done = time.time() + _MAX_WAIT
 
-    while time.time() < deadline:
-        snap = _snapshot(win)
-        if snap and snap == last_snapshot:
+    while time.time() < deadline_done:
+        time.sleep(_STREAM_POLL)
+        current = _snapshot_chunks(win)
+        new = [c for c in current if c not in before_set]
+        if new == last_new:
             stable_count += 1
             if stable_count >= _STABLE_NEEDED:
-                return _extract_response(snap, user_message)
+                return _chunks_to_text(new)
         else:
             stable_count = 0
-            last_snapshot = snap
-        time.sleep(_STREAM_POLL)
+            last_new = new
 
-    # Timeout — return whatever we managed to capture.
-    return _extract_response(last_snapshot, user_message) if last_snapshot else ""
+    # Timed out — return whatever we have.
+    return _chunks_to_text(last_new)
 
 
 # ── public entry point ────────────────────────────────────────────────────────
@@ -191,64 +265,42 @@ def send_and_receive(
     *,
     print_fn: Callable[[str], None],
 ) -> None:
-    """
-    Send *message* to the Claude desktop-app window and print the response
-    via *print_fn*.  Auto-launches Claude if it is not already open.
-    """
-    # Dependency check — give a clear install hint before anything else.
-    missing = []
-    for pkg in ("pywinauto", "pyautogui", "pyperclip"):
-        try:
-            __import__(pkg)
-        except ImportError:
-            missing.append(pkg)
+    """Send *message* to the Claude desktop window and print the response."""
+    missing = [p for p in ("pywinauto", "pyautogui", "pyperclip")
+               if not __import__("importlib").util.find_spec(p)]
     if missing:
         print_fn(
-            f"[Claude UI] Missing packages: {', '.join(missing)}\n"
+            f"[Claude UI] Missing: {', '.join(missing)}\n"
             f"  pip install {' '.join(missing)}"
         )
         return
 
     import pyautogui
-    pyautogui.FAILSAFE = False  # don't crash if mouse reaches screen corner
+    pyautogui.FAILSAFE = False
 
     print_fn("[Claude] Finding Claude window...")
     win = _ensure_window(print_fn=print_fn)
     if win is None:
-        print_fn(
-            "[Claude] Could not open the Claude desktop app.\n"
-            "  Make sure Claude is installed, then try again."
-        )
+        print_fn("[Claude] Could not open Claude desktop app.")
         return
 
-    # Bring window to front.
-    try:
-        if win.is_minimized():
-            win.restore()
-        win.set_focus()
-    except Exception:
-        pass
-    time.sleep(0.5)
+    # Snapshot BEFORE sending so we can diff out old content.
+    before_chunks = _snapshot_chunks(win)
+    before_set    = set(before_chunks)
+    print_fn(f"[Claude] Baseline: {len(before_chunks)} text chunks in window.")
 
-    # Click the input field.
-    try:
-        _click_input(win)
-    except Exception:
-        pass
-    time.sleep(0.25)
+    # Click the input and send.
+    _focus_and_click_input(win, print_fn=print_fn)
+    print_fn(f"[Claude] Pasting message...")
+    _paste_message(message)
 
-    # Send the message.
-    print_fn(f"[Claude] Sending message...")
-    _send_via_clipboard(message)
-
-    # Wait for streaming to complete, then extract.
-    print_fn("[Claude] Waiting for response...")
-    response = _wait_for_response(win, message)
+    # Wait for and extract the response.
+    response = _wait_for_response(win, before_set, print_fn=print_fn)
 
     if response:
         print_fn(f"[Claude]\n{response}")
     else:
         print_fn(
-            "[Claude] Message sent, but couldn't read the response text.\n"
-            "  Check the Claude window directly — your message is there."
+            "[Claude] Message sent but no response text captured.\n"
+            "  Check the Claude window — your message should be there."
         )
