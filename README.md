@@ -38,6 +38,13 @@ If you ever move this folder, re-run the desktop-shortcut setup (ask me, or
 see the PowerShell snippet in this repo's git history) since the shortcut
 points at a fixed path.
 
+## Android APK
+
+The Android app in `android-app/` is a small native WebView client for the
+PC-hosted Life Hub server. Install the APK, start Life Hub on the PC, then
+enter the phone URL printed by the desktop launcher, such as the same-wifi
+`http://<LAN-IP>:8791` URL or the Tailscale URL.
+
 ## What's here today
 
 ```powershell
