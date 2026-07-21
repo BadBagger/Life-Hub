@@ -11,3 +11,4 @@ data/conversation.json
 data/conversation.tmp
 data/auth.json
 data/tailscale/
+data/uploads/

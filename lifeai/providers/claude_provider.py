@@ -56,7 +56,18 @@ def _to_anthropic_messages(messages: list[dict[str, Any]]) -> tuple[str, list[di
 
         if role == "user":
             text = msg.get("content") or ""
-            result.append({"role": "user", "content": [{"type": "text", "text": text}]})
+            blocks: list[dict[str, Any]] = [{"type": "text", "text": text}]
+            image = msg.get("image_data")
+            if image:
+                blocks.append({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": image["mime_type"],
+                        "data": image["base64"],
+                    },
+                })
+            result.append({"role": "user", "content": blocks})
 
         elif role == "assistant":
             blocks: list[dict[str, Any]] = []

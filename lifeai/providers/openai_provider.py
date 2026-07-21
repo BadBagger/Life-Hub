@@ -35,6 +35,31 @@ class OpenAIRateLimitError(OpenAIProviderError):
 register_rate_limit_type(OpenAIRateLimitError)
 
 
+def _prepare_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Translate chat.py's internal-only "image_data" key into OpenAI's
+    actual vision format (a content *list* of text/image_url parts,
+    instead of a plain string) -- the OpenAI SDK validates message shape
+    client-side and would reject an unrecognized "image_data" field
+    outright if passed straight through.
+    """
+    prepared: list[dict[str, Any]] = []
+    for msg in messages:
+        image = msg.get("image_data")
+        if not image:
+            prepared.append(msg)
+            continue
+        new_msg = {k: v for k, v in msg.items() if k != "image_data"}
+        new_msg["content"] = [
+            {"type": "text", "text": msg.get("content") or ""},
+            {
+                "type": "image_url",
+                "image_url": {"url": f"data:{image['mime_type']};base64,{image['base64']}"},
+            },
+        ]
+        prepared.append(new_msg)
+    return prepared
+
+
 class OpenAIProvider:
     def __init__(self, *, api_key: str | None = None, model: str | None = None) -> None:
         try:
@@ -64,7 +89,7 @@ class OpenAIProvider:
         try:
             response = self._client.chat.completions.create(
                 model=self.model,
-                messages=messages,
+                messages=_prepare_messages(messages),
                 tools=tools,
                 tool_choice="auto",
             )

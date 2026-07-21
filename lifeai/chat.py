@@ -189,6 +189,7 @@ def handle_user_message(
     user_input: str,
     *,
     print_fn: Callable[[str], None],
+    image_data: dict[str, str] | None = None,
 ) -> str | None:
     """Process one message outside the terminal REPL (e.g. from the web UI).
 
@@ -199,17 +200,31 @@ def handle_user_message(
     `messages` and returned. Raises on provider failure (same exceptions as
     the terminal loop) so the caller can report the error to whichever
     client is asking -- `messages` is left unchanged in that case.
+
+    `image_data`, if given (`{"mime_type": ..., "base64": ...}`), is an
+    image attached to this one message. It's attached to the message dict
+    only for the duration of the provider call (each provider knows how to
+    translate that into its own vision request format) and stripped back
+    out before the message is persisted -- conversation.json would grow
+    unboundedly if every attached image's base64 data stuck around in the
+    saved history forever.
     """
 
     if route_and_dispatch(user_input, relay_session, print_fn=print_fn):
         return None
 
     messages.append({"role": "user", "content": user_input})
+    user_message = messages[-1]  # stable reference -- messages[-1] itself may point
+    if image_data:                # elsewhere by the time the round below returns, since
+        user_message["image_data"] = image_data  # _run_tool_round can append more entries
     try:
         reply = _run_tool_round(connection, provider, messages)
     except Exception:
         messages.pop()
         raise
+    finally:
+        if image_data:
+            user_message.pop("image_data", None)
     messages.append({"role": "assistant", "content": reply})
     return reply
 

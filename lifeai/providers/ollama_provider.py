@@ -18,6 +18,7 @@ from ..ai_provider import AssistantTurn, ToolCall
 from .provider_pool import register_rate_limit_type
 
 DEFAULT_MODEL = "qwen3:14b"
+DEFAULT_VISION_MODEL = "qwen2.5vl:7b"  # qwen3:14b is text-only; used only when a message has an image
 DEFAULT_ENDPOINT = "http://127.0.0.1:11434"
 DEFAULT_NUM_CTX = 8192  # matches HomeMind's approved "homemind-windows-ollama-8k" profile
 _AVAILABILITY_TIMEOUT = 3.0
@@ -53,25 +54,38 @@ def _to_ollama_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """
     fixed: list[dict[str, Any]] = []
     for msg in messages:
-        if msg.get("role") != "assistant" or not msg.get("tool_calls"):
-            fixed.append(msg)
-            continue
-        new_msg = dict(msg)
-        new_calls = []
-        for call in msg["tool_calls"]:
-            new_call = dict(call)
-            function = dict(call.get("function", {}))
-            args = function.get("arguments")
-            if isinstance(args, str):
-                try:
-                    function["arguments"] = json.loads(args or "{}")
-                except json.JSONDecodeError:
-                    function["arguments"] = {}
-            new_call["function"] = function
-            new_calls.append(new_call)
-        new_msg["tool_calls"] = new_calls
+        new_msg = msg
+
+        if msg.get("role") == "assistant" and msg.get("tool_calls"):
+            new_msg = dict(new_msg)
+            new_calls = []
+            for call in msg["tool_calls"]:
+                new_call = dict(call)
+                function = dict(call.get("function", {}))
+                args = function.get("arguments")
+                if isinstance(args, str):
+                    try:
+                        function["arguments"] = json.loads(args or "{}")
+                    except json.JSONDecodeError:
+                        function["arguments"] = {}
+                new_call["function"] = function
+                new_calls.append(new_call)
+            new_msg["tool_calls"] = new_calls
+
+        # Ollama takes an image as a base64 string in an "images" list on
+        # the message, not the internal-only "image_data" key chat.py uses
+        # to pass it through (that key isn't meaningful to Ollama itself).
+        if msg.get("image_data"):
+            new_msg = dict(new_msg)
+            new_msg["images"] = [msg["image_data"]["base64"]]
+            new_msg.pop("image_data", None)
+
         fixed.append(new_msg)
     return fixed
+
+
+def _has_image(messages: list[dict[str, Any]]) -> bool:
+    return any(msg.get("image_data") for msg in messages)
 
 
 class OllamaProvider:
@@ -79,6 +93,7 @@ class OllamaProvider:
         self,
         *,
         model: str | None = None,
+        vision_model: str | None = None,
         endpoint: str | None = None,
         num_ctx: int | None = None,
     ) -> None:
@@ -90,6 +105,7 @@ class OllamaProvider:
             ) from exc
 
         self.model = model or DEFAULT_MODEL
+        self.vision_model = vision_model or DEFAULT_VISION_MODEL
         self.endpoint = (endpoint or DEFAULT_ENDPOINT).rstrip("/")
         self.num_ctx = num_ctx or DEFAULT_NUM_CTX
 
@@ -126,17 +142,29 @@ class OllamaProvider:
     ) -> AssistantTurn:
         import requests
 
+        using_vision = _has_image(messages)
+        model = self.vision_model if using_vision else self.model
+
+        payload: dict[str, Any] = {
+            "model": model,
+            "stream": False,
+            "think": False,  # ~3-4x faster; the chat loop doesn't use reasoning traces
+            "messages": _to_ollama_messages(messages),
+            "options": {"temperature": 0, "num_ctx": self.num_ctx},
+        }
+        # qwen2.5vl (the vision model) doesn't support tool-calling at all --
+        # confirmed live: Ollama 400s with "does not support tools" if the
+        # "tools" field is present, even as an empty-ish list, whenever the
+        # model is this one. So an image-attached message can't also
+        # trigger a fridge/cleaning/work tool call in the same turn; the
+        # text-only model still gets full tool access as before.
+        if not using_vision:
+            payload["tools"] = tools
+
         try:
             resp = requests.post(
                 f"{self.endpoint}/api/chat",
-                json={
-                    "model": self.model,
-                    "stream": False,
-                    "think": False,  # ~3-4x faster; the chat loop doesn't use reasoning traces
-                    "tools": tools,
-                    "messages": _to_ollama_messages(messages),
-                    "options": {"temperature": 0, "num_ctx": self.num_ctx},
-                },
+                json=payload,
                 timeout=_REQUEST_TIMEOUT,
             )
             resp.raise_for_status()

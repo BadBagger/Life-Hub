@@ -9,14 +9,16 @@ still read/written so a restart doesn't lose context.
 
 from __future__ import annotations
 
+import base64
 import json
 import queue
 import sys
 import threading
+import uuid
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -37,6 +39,11 @@ from ..relay import RelaySession
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 DEFAULT_AUTH_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "auth.json"
+DEFAULT_UPLOAD_DIR = Path(__file__).resolve().parent.parent.parent / "data" / "uploads"
+
+_ALLOWED_IMAGE_TYPES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
+_MAX_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MB -- generous for a phone photo, bounded so a
+# mistaken/huge upload can't fill the disk or blow past a provider's request size limit
 
 
 # Request bodies -- these must live at module scope, not nested inside
@@ -68,8 +75,16 @@ class WorkAdd(BaseModel):
     notes: str = ""
 
 
+class Attachment(BaseModel):
+    path: str
+    kind: str  # "image" or "file"
+    mime_type: str
+    filename: str
+
+
 class ChatMessage(BaseModel):
     message: str
+    attachment: Attachment | None = None
 
 
 class LoginRequest(BaseModel):
@@ -85,10 +100,12 @@ class _AppState:
         database: Path,
         history_path: Path,
         auth_path: Path,
+        upload_dir: Path,
         trust_localhost: bool,
     ) -> None:
         self.database = database
         self.history_path = history_path
+        self.upload_dir = upload_dir
         self.trust_localhost = trust_localhost
         self.lock = threading.Lock()  # conversation state isn't safe for concurrent requests
 
@@ -119,12 +136,14 @@ def create_app(
     database: Path | None = None,
     history_path: Path | None = None,
     auth_path: Path | None = None,
+    upload_dir: Path | None = None,
     trust_localhost: bool = False,
 ) -> FastAPI:
     state = _AppState(
         database=database or DEFAULT_DATABASE,
         history_path=history_path or DEFAULT_HISTORY_PATH,
         auth_path=auth_path or DEFAULT_AUTH_PATH,
+        upload_dir=upload_dir or DEFAULT_UPLOAD_DIR,
         trust_localhost=trust_localhost,
     )
 
@@ -280,6 +299,49 @@ def create_app(
             connection.close()
         return {"status": "done"}
 
+    # ---- uploads (mic/photo/file attachments) --------------------------------
+
+    @app.post("/api/upload")
+    async def upload(file: UploadFile) -> dict[str, Any]:
+        state.upload_dir.mkdir(parents=True, exist_ok=True)
+        ext = Path(file.filename or "").suffix
+        dest = state.upload_dir / f"{uuid.uuid4().hex}{ext}"
+
+        size = 0
+        with dest.open("wb") as out:
+            while chunk := await file.read(1024 * 1024):
+                size += len(chunk)
+                if size > _MAX_UPLOAD_BYTES:
+                    out.close()
+                    dest.unlink(missing_ok=True)
+                    raise HTTPException(413, "File too large (max 15MB)")
+                out.write(chunk)
+
+        mime_type = file.content_type or "application/octet-stream"
+        kind = "image" if mime_type in _ALLOWED_IMAGE_TYPES else "file"
+        return {
+            "path": str(dest),
+            "filename": file.filename or dest.name,
+            "kind": kind,
+            "mime_type": mime_type,
+        }
+
+    def _resolve_attachment_path(attachment: Attachment) -> Path:
+        """Confirm a chat request's attachment path is actually one this
+        server saved, not an arbitrary path the client supplied. The path
+        round-trips through the client between /api/upload and /api/chat,
+        so a buggy or malicious client could otherwise point this at any
+        file on disk -- which would then get read and either embedded as
+        image data or hand a real filesystem path to Claude Code/Codex.
+        """
+        resolved = Path(attachment.path).resolve()
+        upload_dir_resolved = state.upload_dir.resolve()
+        if upload_dir_resolved not in resolved.parents:
+            raise HTTPException(400, "invalid attachment path")
+        if not resolved.is_file():
+            raise HTTPException(400, "attachment file not found")
+        return resolved
+
     # ---- chat ---------------------------------------------------------------
 
     @app.get("/api/chat/history")
@@ -302,8 +364,28 @@ def create_app(
         body, so the UI can show live progress and an elapsed timer.
         """
         text = body.message.strip()
-        if not text:
-            raise HTTPException(400, "message is required")
+        if not text and not body.attachment:
+            raise HTTPException(400, "message or attachment is required")
+
+        # Attachments are handled two ways, both from the same upload:
+        #   - image_data (base64) is passed to handle_user_message so the
+        #     internal AI providers (Ollama/OpenAI/Claude) can actually see
+        #     it via their vision APIs -- built here, not in chat.py, since
+        #     reading the file and validating its path is a web-layer concern.
+        #   - a short note with the real file path is appended to the prompt
+        #     text itself, so relay-routed messages (Claude Code/Codex/
+        #     HomeMind -- CLI agents with real filesystem access) can open
+        #     and look at the file directly rather than needing vision.
+        image_data: dict[str, str] | None = None
+        if body.attachment:
+            resolved = _resolve_attachment_path(body.attachment)
+            if body.attachment.kind == "image":
+                image_data = {
+                    "mime_type": body.attachment.mime_type,
+                    "base64": base64.b64encode(resolved.read_bytes()).decode("ascii"),
+                }
+            note = f"[Attached {body.attachment.kind}: {body.attachment.filename} at {resolved}]"
+            text = f"{text}\n\n{note}" if text else note
 
         def event_stream():
             events: queue.Queue[tuple[str, Any]] = queue.Queue()
@@ -330,6 +412,7 @@ def create_app(
                             state.relay_session,
                             text,
                             print_fn=_print,
+                            image_data=image_data,
                         )
                     except ProviderExhaustedError as exc:
                         events.put(("error", f"All providers are rate-limited: {exc}"))
