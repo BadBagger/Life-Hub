@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Life Hub</title>
+<link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="app">
+    <nav class="sidebar">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <span>Life Hub</span>
+      </div>
+      <button class="nav-item active" data-view="chat">Chat</button>
+      <button class="nav-item" data-view="briefing">Briefing</button>
+      <button class="nav-item" data-view="fridge">Fridge</button>
+      <button class="nav-item" data-view="cleaning">Cleaning</button>
+      <button class="nav-item" data-view="work">Work</button>
+      <div class="sidebar-footer">
+        <div id="providerLabel" class="provider-label">connecting…</div>
+        <div id="backendLabel" class="backend-label"></div>
+      </div>
+    </nav>
+
+    <main class="content">
+      <!-- Chat -->
+      <section id="view-chat" class="view active">
+        <div id="chatLog" class="chat-log"></div>
+        <form id="chatForm" class="chat-input-row">
+          <textarea id="chatInput" placeholder="Ask about the fridge, cleaning, work — or route to Claude Code, Codex, HomeMind…" rows="1"></textarea>
+          <button type="submit" id="chatSend">Send</button>
+        </form>
+      </section>
+
+      <!-- Briefing -->
+      <section id="view-briefing" class="view">
+        <h1>Briefing</h1>
+        <div class="card-grid">
+          <div class="card">
+            <h2>Expiring soon</h2>
+            <ul id="briefExpiring" class="item-list"></ul>
+          </div>
+          <div class="card">
+            <h2>Cleaning overdue</h2>
+            <ul id="briefCleaning" class="item-list"></ul>
+          </div>
+          <div class="card">
+            <h2>Work due soon</h2>
+            <ul id="briefWork" class="item-list"></ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- Fridge -->
+      <section id="view-fridge" class="view">
+        <h1>Fridge &amp; Pantry</h1>
+        <form id="fridgeForm" class="quick-add">
+          <input name="name" placeholder="Item name" required />
+          <input name="quantity" type="number" step="any" placeholder="Qty" value="1" />
+          <input name="unit" placeholder="Unit" />
+          <input name="expires_on" type="date" />
+          <button type="submit">Add</button>
+        </form>
+        <ul id="fridgeList" class="item-list large"></ul>
+      </section>
+
+      <!-- Cleaning -->
+      <section id="view-cleaning" class="view">
+        <h1>Cleaning</h1>
+        <form id="cleanForm" class="quick-add">
+          <input name="name" placeholder="Task name" required />
+          <input name="area" placeholder="Area" />
+          <input name="frequency_days" type="number" min="1" placeholder="Every N days" required />
+          <button type="submit">Add</button>
+        </form>
+        <ul id="cleanList" class="item-list large"></ul>
+      </section>
+
+      <!-- Work -->
+      <section id="view-work" class="view">
+        <h1>Work</h1>
+        <form id="workForm" class="quick-add">
+          <input name="title" placeholder="Title" required />
+          <input name="due_at" type="date" />
+          <button type="submit">Add</button>
+        </form>
+        <ul id="workList" class="item-list large"></ul>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

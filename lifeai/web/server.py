@@ -1,0 +1,281 @@
+"""FastAPI backend for the Life Hub web/desktop UI.
+
+Reuses the existing db / ai_provider / relay / chat modules as-is -- this
+is a thin HTTP layer over the same logic the terminal REPL already used.
+Conversation state (messages, relay session) lives in memory for the
+lifetime of the server process; the on-disk conversation.json history is
+still read/written so a restart doesn't lose context.
+"""
+
+from __future__ import annotations
+
+import sys
+import threading
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from .. import db
+from ..chat import (
+    DEFAULT_HISTORY_PATH,
+    _load_history,
+    _provider_label,
+    _save_history,
+    _system_prompt,
+    handle_user_message,
+)
+from ..cli import DEFAULT_DATABASE, _build_provider_pool
+from ..providers.provider_pool import ProviderExhaustedError
+from ..relay import RelaySession
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+# Request bodies -- these must live at module scope, not nested inside
+# create_app(). With `from __future__ import annotations`, FastAPI resolves
+# parameter annotations like `body: FridgeAdd` as strings against the
+# endpoint function's *module* globals; a class defined inside create_app()
+# isn't reachable that way, so FastAPI silently fails to treat it as a JSON
+# body and instead expects "body" as a query parameter (422 "Field required").
+
+
+class FridgeAdd(BaseModel):
+    name: str
+    quantity: float = 1
+    unit: str = ""
+    expires_on: str | None = None
+    notes: str = ""
+
+
+class CleanAdd(BaseModel):
+    name: str
+    area: str = ""
+    frequency_days: int
+    notes: str = ""
+
+
+class WorkAdd(BaseModel):
+    title: str
+    due_at: str | None = None
+    notes: str = ""
+
+
+class ChatMessage(BaseModel):
+    message: str
+
+
+class _AppState:
+    """Everything that needs to persist across requests, built once at startup."""
+
+    def __init__(self, *, database: Path, history_path: Path) -> None:
+        self.database = database
+        self.history_path = history_path
+        self.lock = threading.Lock()  # conversation state isn't safe for concurrent requests
+
+        db.initialize_database(db.connect(database))
+
+        try:
+            self.provider = _build_provider_pool()
+            self.provider_error: str | None = None
+        except RuntimeError as exc:
+            self.provider = None
+            self.provider_error = str(exc)
+
+        saved = _load_history(history_path)
+        self.messages: list[dict[str, Any]] = [
+            {"role": "system", "content": _system_prompt()},
+            *saved,
+        ]
+        self.relay_session = RelaySession()
+
+    def connect(self):
+        return db.connect(self.database)
+
+
+def create_app(*, database: Path | None = None, history_path: Path | None = None) -> FastAPI:
+    state = _AppState(
+        database=database or DEFAULT_DATABASE,
+        history_path=history_path or DEFAULT_HISTORY_PATH,
+    )
+
+    app = FastAPI(title="Life Hub")
+    app.state.lifehub = state
+
+    # ---- dashboard data -----------------------------------------------------
+
+    @app.get("/api/dashboard")
+    def get_dashboard() -> dict[str, Any]:
+        connection = state.connect()
+        try:
+            return {
+                "fridge": db.list_fridge_items(connection),
+                "cleaning": db.list_cleaning_tasks(connection),
+                "work": db.list_work_items(connection),
+                "briefing": db.build_briefing(connection),
+                "provider_label": (
+                    _provider_label(state.provider) if state.provider else None
+                ),
+                "provider_error": state.provider_error,
+            }
+        finally:
+            connection.close()
+
+    # ---- fridge ---------------------------------------------------------------
+
+    @app.post("/api/fridge")
+    def add_fridge(body: FridgeAdd) -> dict[str, Any]:
+        connection = state.connect()
+        try:
+            item_id = db.add_fridge_item(
+                connection,
+                name=body.name,
+                quantity=body.quantity,
+                unit=body.unit,
+                expires_on=body.expires_on,
+                notes=body.notes,
+            )
+        except db.LifeHubError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        finally:
+            connection.close()
+        return {"item_id": item_id}
+
+    @app.post("/api/fridge/{item_id}/consume")
+    def consume_fridge(item_id: str) -> dict[str, Any]:
+        connection = state.connect()
+        try:
+            db.consume_fridge_item(connection, item_id)
+        except db.LifeHubError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        finally:
+            connection.close()
+        return {"status": "consumed"}
+
+    # ---- cleaning ---------------------------------------------------------------
+
+    @app.post("/api/clean")
+    def add_clean(body: CleanAdd) -> dict[str, Any]:
+        connection = state.connect()
+        try:
+            task_id = db.add_cleaning_task(
+                connection,
+                name=body.name,
+                area=body.area,
+                frequency_days=body.frequency_days,
+                notes=body.notes,
+            )
+        except db.LifeHubError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        finally:
+            connection.close()
+        return {"task_id": task_id}
+
+    @app.post("/api/clean/{task_id}/done")
+    def done_clean(task_id: str) -> dict[str, Any]:
+        connection = state.connect()
+        try:
+            db.mark_cleaning_done(connection, task_id)
+        except db.LifeHubError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        finally:
+            connection.close()
+        return {"status": "done"}
+
+    # ---- work ---------------------------------------------------------------
+
+    @app.post("/api/work")
+    def add_work(body: WorkAdd) -> dict[str, Any]:
+        connection = state.connect()
+        try:
+            item_id = db.add_work_item(
+                connection, title=body.title, due_at=body.due_at, notes=body.notes
+            )
+        except db.LifeHubError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        finally:
+            connection.close()
+        return {"item_id": item_id}
+
+    @app.post("/api/work/{item_id}/done")
+    def done_work(item_id: str) -> dict[str, Any]:
+        connection = state.connect()
+        try:
+            db.mark_work_done(connection, item_id)
+        except db.LifeHubError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        finally:
+            connection.close()
+        return {"status": "done"}
+
+    # ---- chat ---------------------------------------------------------------
+
+    @app.get("/api/chat/history")
+    def chat_history() -> dict[str, Any]:
+        with state.lock:
+            visible = [m for m in state.messages if m.get("role") in ("user", "assistant")]
+        return {"messages": visible, "backend": state.relay_session.backend}
+
+    @app.post("/api/chat")
+    def chat(body: ChatMessage) -> dict[str, Any]:
+        text = body.message.strip()
+        if not text:
+            raise HTTPException(400, "message is required")
+
+        lines: list[str] = []
+
+        def _print(line: str) -> None:
+            lines.append(line)
+
+        with state.lock:
+            if state.provider is None:
+                raise HTTPException(
+                    503,
+                    state.provider_error
+                    or "No AI provider configured. Set ANTHROPIC_API_KEY or OPENAI_API_KEY.",
+                )
+            connection = state.connect()
+            try:
+                reply = handle_user_message(
+                    connection,
+                    state.provider,
+                    state.messages,
+                    state.relay_session,
+                    text,
+                    print_fn=_print,
+                )
+            except ProviderExhaustedError as exc:
+                raise HTTPException(429, f"All providers are rate-limited: {exc}") from exc
+            except Exception as exc:  # noqa: BLE001 -- surface any backend failure to the UI
+                raise HTTPException(500, f"Backend error: {exc}") from exc
+            finally:
+                connection.close()
+            _save_history(state.history_path, state.messages)
+
+        return {
+            "reply": reply,
+            "lines": lines,
+            "backend": state.relay_session.backend,
+            "provider_label": _provider_label(state.provider),
+        }
+
+    # ---- static frontend -----------------------------------------------------
+
+    app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+    @app.get("/")
+    def index() -> FileResponse:
+        return FileResponse(STATIC_DIR / "index.html")
+
+    return app
+
+
+def run(*, host: str = "127.0.0.1", port: int = 8765, database: Path | None = None) -> None:
+    import uvicorn
+
+    app = create_app(database=database)
+    print(f"Life Hub running at http://{host}:{port}  (Ctrl+C to stop)", file=sys.stderr)
+    uvicorn.run(app, host=host, port=port, log_level="warning")

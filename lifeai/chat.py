@@ -181,6 +181,39 @@ def _provider_label(provider: AIProvider | ProviderPool) -> str:
     return getattr(provider, "label", type(provider).__name__)
 
 
+def handle_user_message(
+    connection: sqlite3.Connection,
+    provider: AIProvider | ProviderPool,
+    messages: list[dict[str, Any]],
+    relay_session: RelaySession,
+    user_input: str,
+    *,
+    print_fn: Callable[[str], None],
+) -> str | None:
+    """Process one message outside the terminal REPL (e.g. from the web UI).
+
+    Tries relay routing first (Claude Code / Codex / HomeMind); if the
+    message is handled externally, output goes through `print_fn` and this
+    returns None. Otherwise the message is appended to `messages`, sent to
+    the internal AI provider, and the reply text is both appended to
+    `messages` and returned. Raises on provider failure (same exceptions as
+    the terminal loop) so the caller can report the error to whichever
+    client is asking -- `messages` is left unchanged in that case.
+    """
+
+    if route_and_dispatch(user_input, relay_session, print_fn=print_fn):
+        return None
+
+    messages.append({"role": "user", "content": user_input})
+    try:
+        reply = _run_tool_round(connection, provider, messages)
+    except Exception:
+        messages.pop()
+        raise
+    messages.append({"role": "assistant", "content": reply})
+    return reply
+
+
 def run_chat_loop(
     connection: sqlite3.Connection,
     provider: AIProvider | ProviderPool,

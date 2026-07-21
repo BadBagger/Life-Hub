@@ -211,6 +211,19 @@ def command_work_done(args: argparse.Namespace) -> int:
     return 0
 
 
+def command_web(args: argparse.Namespace) -> int:
+    from .web.server import run
+
+    run(host=args.host, port=args.port, database=args.database)
+    return 0
+
+
+def command_desktop(args: argparse.Namespace) -> int:
+    from .desktop import main as desktop_main
+
+    return desktop_main(database=args.database, port=args.port)
+
+
 def command_briefing(args: argparse.Namespace) -> int:
     connection = _connect(args)
     try:
@@ -292,6 +305,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Force a specific provider instead of auto-detecting from available keys.",
     )
     chat.set_defaults(handler=command_chat)
+
+    web = subparsers.add_parser(
+        "web", help="Run the Life Hub web UI as a local server (open in a browser)."
+    )
+    web.add_argument("--host", default="127.0.0.1")
+    web.add_argument("--port", type=int, default=8765)
+    web.set_defaults(handler=command_web)
+
+    desktop = subparsers.add_parser(
+        "desktop", help="Open Life Hub as a native desktop window (recommended)."
+    )
+    desktop.add_argument("--port", type=int, default=8765)
+    desktop.set_defaults(handler=command_desktop)
 
     return parser
 

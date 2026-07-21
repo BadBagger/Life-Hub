@@ -15,6 +15,9 @@ dependencies = [
     "pyperclip>=1.8",
     "pillow>=10.0",
     "requests>=2.30",
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+    "pywebview>=5.0",
 ]
 
 [tool.setuptools.packages.find]
