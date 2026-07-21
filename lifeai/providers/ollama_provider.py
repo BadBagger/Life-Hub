@@ -148,7 +148,17 @@ class OllamaProvider:
         payload: dict[str, Any] = {
             "model": model,
             "stream": False,
-            "think": False,  # ~3-4x faster; the chat loop doesn't use reasoning traces
+            # Reasoning before answering measurably improves response quality
+            # on anything not a trivial greeting or tool call -- verified
+            # live: "life up are you smarter dumb" got a generic canned
+            # redirect with think=False, but an actually-engaged, contextual
+            # reply with think=True, for ~1-2s extra latency (not the ~4x
+            # blanket cost measured earlier without tool definitions in the
+            # request -- with tools present the gap is much smaller).
+            # Skipped for vision calls: unverified interaction with the
+            # vision model, and not worth the risk for what's mostly a
+            # "describe this image" use case anyway.
+            "think": not using_vision,
             "messages": _to_ollama_messages(messages),
             "options": {"temperature": 0, "num_ctx": self.num_ctx},
         }
