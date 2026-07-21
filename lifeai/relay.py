@@ -98,6 +98,12 @@ def _resolve_windows_shim(name: str) -> str:
     resolved = shutil.which(name)
     return resolved or name
 
+
+def _shorten(text: str, limit: int) -> str:
+    """Collapse newlines and truncate for a single-line progress display."""
+    flat = " ".join(text.split())
+    return flat if len(flat) <= limit else flat[: limit - 1] + "…"
+
 # ---------------------------------------------------------------------------
 # Routing — explicit override patterns (always respected, no AI needed)
 # ---------------------------------------------------------------------------
@@ -292,7 +298,20 @@ def _run_claude_code(
 
 
 def _parse_claude_json(line: str, print_fn: Callable[[str], None]) -> None:
-    """Extract assistant text from a Claude Code stream-json event line."""
+    """Extract assistant text and play-by-play progress from a Claude Code
+    stream-json event line.
+
+    Content blocks inside "assistant" events follow the standard Anthropic
+    Messages API content-block schema. Alongside {"type":"text",...} blocks
+    (the reply text), tool use shows up as {"type":"tool_use","name":...,
+    "input":{...}} -- surfacing those gives a step-by-step activity view
+    similar to what Claude Code's own UI shows, instead of a silent wait
+    followed by one final reply. (Not live-verified against this schema the
+    way the Codex parser below was, since no ANTHROPIC_API_KEY is configured
+    in this environment to run a real -p session against -- based on the
+    documented/standard Anthropic content-block format that the existing
+    text-block handling already relies on.)
+    """
     try:
         event = json.loads(line)
     except json.JSONDecodeError:
@@ -304,8 +323,13 @@ def _parse_claude_json(line: str, print_fn: Callable[[str], None]) -> None:
     if event.get("type") == "assistant":
         message = event.get("message", {})
         for block in message.get("content", []):
-            if block.get("type") == "text" and block.get("text"):
+            block_type = block.get("type")
+            if block_type == "text" and block.get("text"):
                 print_fn(block["text"])
+            elif block_type == "tool_use":
+                name = block.get("name", "tool")
+                summary = _shorten(json.dumps(block.get("input", {})), 120)
+                print_fn(f"[Claude Code] using {name}: {summary}")
     elif event.get("type") == "result" and event.get("is_error"):
         result = event.get("result", "unknown")
         if "not logged in" in result.lower() or "login" in result.lower():
@@ -360,21 +384,35 @@ def _parse_codex_jsonl(
     print_fn: Callable[[str], None],
     captured_id: list[str],
 ) -> None:
-    """Extract assistant text and session ID from a Codex JSONL event line.
+    """Extract assistant text, play-by-play progress, and the session ID
+    from a Codex JSONL event line.
 
     Handles the event shape the installed `@openai/codex` CLI actually
-    emits (verified live: npx --yes @openai/codex exec --json "..."):
+    emits (verified live: npx --yes @openai/codex exec --json "..."). A
+    plain text-only turn looks like:
 
       {"type":"thread.started","thread_id":"..."}
       {"type":"turn.started"}
       {"type":"item.completed","item":{"type":"agent_message","text":"..."}}
       {"type":"turn.completed","usage":{...}}
 
+    A turn that runs a shell command additionally emits, verified live
+    against a real "list files, count .py files" task:
+
+      {"type":"item.started","item":{"id":"item_1","type":"command_execution",
+        "command":"...","status":"in_progress"}}
+      {"type":"item.completed","item":{"id":"item_1","type":"command_execution",
+        "command":"...","aggregated_output":"...","exit_code":0,"status":"completed"}}
+
+    Surfacing command_execution start/finish (matching the step-by-step
+    activity view Codex's own UI shows) is what gives the relay a "play by
+    play" instead of just a silent wait followed by one final reply.
+
     The reply text is nested under item.text (not a top-level "message"
     event), and the resumable session ID is thread_id on "thread.started"
-    (not session_id/id at the top level) -- the previous parser expected an
-    older/different schema and silently printed nothing for every message
-    while never capturing a session ID to resume.
+    (not session_id/id at the top level) -- an earlier version of this
+    parser expected an older/different schema and silently printed nothing
+    for every message while never capturing a session ID to resume.
 
     Also keeps the older top-level "message"/"agent_message"/"output" shapes
     as a fallback in case a different CLI version emits those instead.
@@ -396,17 +434,41 @@ def _parse_codex_jsonl(
             captured_id.append(thread_id)
         return
 
+    if event_type == "item.started":
+        item = event.get("item") or {}
+        if item.get("type") == "command_execution":
+            command = _shorten(item.get("command", ""), 160)
+            print_fn(f"[Codex] $ {command}")
+        return
+
     if event_type == "item.completed":
         item = event.get("item") or {}
-        if item.get("type") == "agent_message" and item.get("text"):
+        item_type = item.get("type")
+
+        if item_type == "agent_message" and item.get("text"):
             print_fn(str(item["text"]))
+            return
+
+        if item_type == "command_execution":
+            exit_code = item.get("exit_code")
+            if exit_code == 0:
+                print_fn("[Codex] ✓ command finished")
+            else:
+                output = _shorten(item.get("aggregated_output", ""), 200)
+                print_fn(f"[Codex] ✗ command exited {exit_code}: {output}")
+            return
+
+        # Unknown/future item types (patch application, file edits, etc.) --
+        # still surface something rather than going silent on real work.
+        if item_type and item_type != "agent_message":
+            print_fn(f"[Codex] {item_type} done")
         return
 
     if event_type == "error":
         print_fn(f"[Codex error: {event.get('message', line)}]")
         return
 
-    if event_type in {"turn.started", "turn.completed", "item.started", "item.updated"}:
+    if event_type in {"turn.started", "turn.completed", "item.updated"}:
         return  # bookkeeping events with nothing user-facing to show
 
     # --- fallback: older/different CLI versions' flat event shapes ---
