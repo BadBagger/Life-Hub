@@ -360,7 +360,25 @@ def _parse_codex_jsonl(
     print_fn: Callable[[str], None],
     captured_id: list[str],
 ) -> None:
-    """Extract assistant text and session ID from a Codex JSONL event line."""
+    """Extract assistant text and session ID from a Codex JSONL event line.
+
+    Handles the event shape the installed `@openai/codex` CLI actually
+    emits (verified live: npx --yes @openai/codex exec --json "..."):
+
+      {"type":"thread.started","thread_id":"..."}
+      {"type":"turn.started"}
+      {"type":"item.completed","item":{"type":"agent_message","text":"..."}}
+      {"type":"turn.completed","usage":{...}}
+
+    The reply text is nested under item.text (not a top-level "message"
+    event), and the resumable session ID is thread_id on "thread.started"
+    (not session_id/id at the top level) -- the previous parser expected an
+    older/different schema and silently printed nothing for every message
+    while never capturing a session ID to resume.
+
+    Also keeps the older top-level "message"/"agent_message"/"output" shapes
+    as a fallback in case a different CLI version emits those instead.
+    """
     try:
         event = json.loads(line)
     except json.JSONDecodeError:
@@ -372,7 +390,26 @@ def _parse_codex_jsonl(
 
     event_type = event.get("type", "")
 
-    # Capture session ID from any event that carries it.
+    if event_type == "thread.started":
+        thread_id = event.get("thread_id") or ""
+        if thread_id and not captured_id:
+            captured_id.append(thread_id)
+        return
+
+    if event_type == "item.completed":
+        item = event.get("item") or {}
+        if item.get("type") == "agent_message" and item.get("text"):
+            print_fn(str(item["text"]))
+        return
+
+    if event_type == "error":
+        print_fn(f"[Codex error: {event.get('message', line)}]")
+        return
+
+    if event_type in {"turn.started", "turn.completed", "item.started", "item.updated"}:
+        return  # bookkeeping events with nothing user-facing to show
+
+    # --- fallback: older/different CLI versions' flat event shapes ---
     sid = event.get("session_id") or event.get("id") or ""
     if sid and not captured_id and len(sid) > 8:
         captured_id.append(sid)
@@ -391,8 +428,6 @@ def _parse_codex_jsonl(
         text = event.get("text") or event.get("content") or ""
         if text:
             print_fn(str(text))
-    elif event_type == "error":
-        print_fn(f"[Codex error: {event.get('message', line)}]")
 
 
 # ---------------------------------------------------------------------------
