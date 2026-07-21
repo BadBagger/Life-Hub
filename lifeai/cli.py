@@ -14,23 +14,38 @@ DEFAULT_DATABASE = Path(__file__).resolve().parent.parent / "data" / "lifehub.db
 
 
 def _build_provider_pool(only: str | None = None):
-    """Build an ordered ProviderPool from whichever API keys are configured.
+    """Build an ordered ProviderPool from whichever providers are available.
 
-    Order: Claude → GPT-4o → GPT-4o-mini (cheapest fallback).
-    Pass `only` to force a single provider by name ("claude" or "openai").
-    Returns a ProviderPool (even with one entry) so the chat loop always
-    gets the same interface regardless of how many providers are available.
+    Order: local Ollama (free, private, no API cost) → Claude → GPT-4o →
+    GPT-4o-mini (cheapest cloud fallback). Local goes first so everyday
+    fridge/cleaning/work chat doesn't spend API credits on requests a local
+    model handles fine; it also participates in the pool's normal
+    rate-limit/failure fallback, so if Ollama isn't running or drops mid
+    conversation, the next provider in line picks it up automatically.
+    Pass `only` to force a single provider by name ("ollama", "claude", or
+    "openai"). Returns a ProviderPool (even with one entry) so the chat loop
+    always gets the same interface regardless of how many providers are
+    available.
     """
     import os
     from .providers.provider_pool import ProviderPool
+    from .providers.ollama_provider import OllamaProvider, OllamaProviderError
     from .providers.claude_provider import ClaudeProvider, ClaudeProviderError
     from .providers.openai_provider import OpenAIProvider, OpenAIProviderError
 
     pairs = []
     errors = []
 
+    want_ollama = only in (None, "ollama")
     want_claude = only in (None, "claude")
     want_openai = only in (None, "openai")
+
+    if want_ollama:
+        try:
+            p = OllamaProvider()
+            pairs.append((f"local:{p.model}", p))
+        except OllamaProviderError as exc:
+            errors.append(f"Local (Ollama): {exc}")
 
     if want_claude:
         try:
@@ -52,9 +67,9 @@ def _build_provider_pool(only: str | None = None):
                 errors.append(f"OpenAI ({model}): {exc}")
 
     if not pairs:
-        msg = "No AI providers are available. Set at least one API key:\n"
-        msg += "  ANTHROPIC_API_KEY  for Claude\n"
-        msg += "  OPENAI_API_KEY     for OpenAI\n"
+        msg = "No AI providers are available. Either:\n"
+        msg += "  - Run Ollama locally with `ollama pull qwen3:14b`, or\n"
+        msg += "  - Set an API key: ANTHROPIC_API_KEY (Claude) or OPENAI_API_KEY (OpenAI)\n"
         if errors:
             msg += "\nErrors encountered:\n" + "\n".join(f"  {e}" for e in errors)
         raise RuntimeError(msg)
@@ -300,7 +315,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     chat.add_argument(
         "--provider",
-        choices=("claude", "openai"),
+        choices=("ollama", "claude", "openai"),
         default=None,
         help="Force a specific provider instead of auto-detecting from available keys.",
     )
