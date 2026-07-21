@@ -273,7 +273,7 @@ def create_app(*, database: Path | None = None, history_path: Path | None = None
     return app
 
 
-def run(*, host: str = "127.0.0.1", port: int = 8765, database: Path | None = None) -> None:
+def run(*, host: str = "127.0.0.1", port: int = 8791, database: Path | None = None) -> None:
     import uvicorn
 
     app = create_app(database=database)

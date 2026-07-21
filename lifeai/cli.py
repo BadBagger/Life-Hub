@@ -310,13 +310,13 @@ def build_parser() -> argparse.ArgumentParser:
         "web", help="Run the Life Hub web UI as a local server (open in a browser)."
     )
     web.add_argument("--host", default="127.0.0.1")
-    web.add_argument("--port", type=int, default=8765)
+    web.add_argument("--port", type=int, default=8791)
     web.set_defaults(handler=command_web)
 
     desktop = subparsers.add_parser(
         "desktop", help="Open Life Hub as a native desktop window (recommended)."
     )
-    desktop.add_argument("--port", type=int, default=8765)
+    desktop.add_argument("--port", type=int, default=8791)
     desktop.set_defaults(handler=command_desktop)
 
     return parser
