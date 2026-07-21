@@ -6,8 +6,17 @@
 // Deliberately only caches the static app shell (HTML/CSS/JS/icons/
 // manifest) -- never /api/* -- so fridge/chat/etc. data is always fetched
 // live and never served stale from cache.
-
-const CACHE_NAME = "lifehub-shell-v1";
+//
+// IMPORTANT: bump CACHE_NAME whenever this file changes, even if the only
+// actual edit is to app.js/index.html/style.css. Browsers only re-check a
+// service worker for updates by byte-diffing *this script* -- changing the
+// files it caches does nothing on its own, since this script's own bytes
+// are unchanged. Without a version bump here, a device that already
+// installed the SW keeps serving whatever it cached at install time
+// indefinitely, no matter how many times the server-side files are fixed.
+// (Learned the hard way: a real fix shipped and re-verified server-side
+// kept failing on one device because of exactly this.)
+const CACHE_NAME = "lifehub-shell-v2";
 const SHELL_FILES = [
   "/",
   "/static/style.css",
@@ -41,18 +50,24 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Cache-first for the static shell, falling back to network (and
-  // refreshing the cache) for anything else same-origin.
+  // Network-first: this app is under active development, so always prefer
+  // the live version over anything cached, and only fall back to cache if
+  // the network is actually unreachable (offline). Cache-first was the
+  // original choice and is the "textbook" PWA pattern, but it means every
+  // shipped fix silently never reaches an already-installed device unless
+  // this script's own bytes also change (see CACHE_NAME note above) --
+  // too easy to get wrong during fast iteration. Network-first trades a
+  // little offline robustness for "reload always gets the latest," which
+  // matters more right now.
   event.respondWith(
-    caches.match(event.request).then((cached) => {
-      if (cached) return cached;
-      return fetch(event.request).then((response) => {
+    fetch(event.request)
+      .then((response) => {
         if (response.ok) {
           const copy = response.clone();
           caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
         }
         return response;
-      });
-    })
+      })
+      .catch(() => caches.match(event.request))
   );
 });
