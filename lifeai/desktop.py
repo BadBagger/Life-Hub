@@ -99,7 +99,7 @@ def main(*, database: Path | None = None, port: int = DEFAULT_PORT) -> int:
             file=sys.stderr,
         )
 
-    app = create_app(database=database)
+    app = create_app(database=database, trust_localhost=True)
     config = uvicorn.Config(app, host="0.0.0.0", port=chosen_port, log_level="warning")
     server = uvicorn.Server(config)
 
@@ -125,7 +125,7 @@ def main(*, database: Path | None = None, port: int = DEFAULT_PORT) -> int:
     print("Life Hub desktop window starting…")
     print(f"  On this PC:    http://127.0.0.1:{chosen_port}")
     print(f"  On your phone: http://{lan_ip}:{chosen_port}  (same wifi network)")
-    print(f"  PIN: {app.state.lifehub.pin}  (enter this once per device -- it's remembered after)")
+    print(f"  PIN (for phone access only): {app.state.lifehub.pin}")
 
     webview.create_window(
         "Life Hub",

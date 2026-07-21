@@ -79,9 +79,17 @@ class LoginRequest(BaseModel):
 class _AppState:
     """Everything that needs to persist across requests, built once at startup."""
 
-    def __init__(self, *, database: Path, history_path: Path, auth_path: Path) -> None:
+    def __init__(
+        self,
+        *,
+        database: Path,
+        history_path: Path,
+        auth_path: Path,
+        trust_localhost: bool,
+    ) -> None:
         self.database = database
         self.history_path = history_path
+        self.trust_localhost = trust_localhost
         self.lock = threading.Lock()  # conversation state isn't safe for concurrent requests
 
         self.pin, self.auth_secret = auth.load_or_create_pin(auth_path)
@@ -111,11 +119,13 @@ def create_app(
     database: Path | None = None,
     history_path: Path | None = None,
     auth_path: Path | None = None,
+    trust_localhost: bool = False,
 ) -> FastAPI:
     state = _AppState(
         database=database or DEFAULT_DATABASE,
         history_path=history_path or DEFAULT_HISTORY_PATH,
         auth_path=auth_path or DEFAULT_AUTH_PATH,
+        trust_localhost=trust_localhost,
     )
 
     app = FastAPI(title="Life Hub")
@@ -126,10 +136,20 @@ def create_app(
     # from a phone on the same wifi network -- without this, anyone on that
     # network gets full read/write access plus the ability to route messages
     # through Claude Code/Codex/HomeMind (real command execution on this PC).
+    #
+    # When trust_localhost is set (the desktop app only -- see desktop.py),
+    # requests from 127.0.0.1/::1 skip the PIN entirely: pywebview's window
+    # always talks to 127.0.0.1, and if you're already sitting at this PC
+    # running the desktop launcher, prompting for a PIN protects against
+    # nothing a phone/LAN client couldn't already be blocked from. A request
+    # from any other IP -- i.e. your phone over wifi -- still requires it.
 
     @app.middleware("http")
     async def require_pin(request: Request, call_next):
         if request.url.path == "/api/login":
+            return await call_next(request)
+
+        if state.trust_localhost and request.client and request.client.host in ("127.0.0.1", "::1"):
             return await call_next(request)
 
         cookie = request.cookies.get(auth.COOKIE_NAME)
