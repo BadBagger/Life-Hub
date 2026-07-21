@@ -19,7 +19,7 @@
       <button class="nav-item" data-view="cleaning">Cleaning</button>
       <button class="nav-item" data-view="work">Work</button>
       <div class="sidebar-footer">
-        <div id="providerLabel" class="provider-label">connecting…</div>
+        <div id="providerLabel" class="provider-label">connecting...</div>
         <div id="backendLabel" class="backend-label"></div>
       </div>
     </nav>
@@ -27,9 +27,22 @@
     <main class="content">
       <!-- Chat -->
       <section id="view-chat" class="view active">
+        <header class="chat-header">
+          <div>
+            <p class="eyebrow">Personal AI switchboard</p>
+            <h1>Life Hub</h1>
+          </div>
+          <div class="agent-strip" aria-label="Available assistants">
+            <span class="agent-pill active" data-agent="internal"><img src="/static/assets/life-hub-bot.png" alt="" /> Life Hub</span>
+            <span class="agent-pill" data-agent="codex">Cx Codex</span>
+            <span class="agent-pill" data-agent="claude">Cl Claude</span>
+            <span class="agent-pill" data-agent="homemind">Hm HomeMind</span>
+            <span class="agent-pill" data-agent="openai">Ai OpenAI</span>
+          </div>
+        </header>
         <div id="chatLog" class="chat-log"></div>
         <form id="chatForm" class="chat-input-row">
-          <textarea id="chatInput" placeholder="Ask about the fridge, cleaning, work — or route to Claude Code, Codex, HomeMind…" rows="1"></textarea>
+          <textarea id="chatInput" placeholder="Ask about the fridge, cleaning, work - or route to Claude Code, Codex, HomeMind..." rows="1"></textarea>
           <button type="submit" id="chatSend">Send</button>
         </form>
       </section>

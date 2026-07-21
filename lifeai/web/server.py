@@ -9,13 +9,15 @@ still read/written so a restart doesn't lose context.
 
 from __future__ import annotations
 
+import json
+import queue
 import sys
 import threading
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -220,47 +222,83 @@ def create_app(*, database: Path | None = None, history_path: Path | None = None
         return {"messages": visible, "backend": state.relay_session.backend}
 
     @app.post("/api/chat")
-    def chat(body: ChatMessage) -> dict[str, Any]:
+    def chat(body: ChatMessage) -> StreamingResponse:
+        """Stream progress as it happens instead of blocking silently.
+
+        Relay backends (Claude Code, Codex, HomeMind) can take anywhere from
+        a few seconds to over a minute -- with a plain request/response the
+        client had nothing to show but a static "..." for the whole wait.
+        handle_user_message already emits intermediate status lines via
+        print_fn as they happen (e.g. "[Codex | starting new session...]");
+        this forwards each one to the client immediately over
+        text/event-stream instead of batching them all into the final JSON
+        body, so the UI can show live progress and an elapsed timer.
+        """
         text = body.message.strip()
         if not text:
             raise HTTPException(400, "message is required")
 
-        lines: list[str] = []
+        def event_stream():
+            events: queue.Queue[tuple[str, Any]] = queue.Queue()
 
-        def _print(line: str) -> None:
-            lines.append(line)
+            def _print(line: str) -> None:
+                events.put(("line", line))
 
-        with state.lock:
-            if state.provider is None:
-                raise HTTPException(
-                    503,
-                    state.provider_error
-                    or "No AI provider configured. Set ANTHROPIC_API_KEY or OPENAI_API_KEY.",
-                )
-            connection = state.connect()
-            try:
-                reply = handle_user_message(
-                    connection,
-                    state.provider,
-                    state.messages,
-                    state.relay_session,
-                    text,
-                    print_fn=_print,
-                )
-            except ProviderExhaustedError as exc:
-                raise HTTPException(429, f"All providers are rate-limited: {exc}") from exc
-            except Exception as exc:  # noqa: BLE001 -- surface any backend failure to the UI
-                raise HTTPException(500, f"Backend error: {exc}") from exc
-            finally:
-                connection.close()
-            _save_history(state.history_path, state.messages)
+            def worker() -> None:
+                with state.lock:
+                    if state.provider is None:
+                        events.put((
+                            "error",
+                            state.provider_error
+                            or "No AI provider configured. Set ANTHROPIC_API_KEY or OPENAI_API_KEY.",
+                        ))
+                        events.put(("__end__", None))
+                        return
+                    connection = state.connect()
+                    try:
+                        reply = handle_user_message(
+                            connection,
+                            state.provider,
+                            state.messages,
+                            state.relay_session,
+                            text,
+                            print_fn=_print,
+                        )
+                    except ProviderExhaustedError as exc:
+                        events.put(("error", f"All providers are rate-limited: {exc}"))
+                        events.put(("__end__", None))
+                        return
+                    except Exception as exc:  # noqa: BLE001 -- surface any backend failure to the UI
+                        events.put(("error", f"Backend error: {exc}"))
+                        events.put(("__end__", None))
+                        return
+                    finally:
+                        connection.close()
+                    _save_history(state.history_path, state.messages)
 
-        return {
-            "reply": reply,
-            "lines": lines,
-            "backend": state.relay_session.backend,
-            "provider_label": _provider_label(state.provider),
-        }
+                events.put((
+                    "done",
+                    {
+                        "reply": reply,
+                        "backend": state.relay_session.backend,
+                        "provider_label": _provider_label(state.provider),
+                    },
+                ))
+                events.put(("__end__", None))
+
+            threading.Thread(target=worker, daemon=True).start()
+
+            while True:
+                kind, payload = events.get()
+                if kind == "__end__":
+                    break
+                yield f"data: {json.dumps({'type': kind, 'payload': payload})}\n\n"
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     # ---- static frontend -----------------------------------------------------
 
