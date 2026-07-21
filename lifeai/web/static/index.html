@@ -45,9 +45,23 @@
           </div>
         </header>
         <div id="chatLog" class="chat-log"></div>
-        <form id="chatForm" class="chat-input-row">
-          <textarea id="chatInput" placeholder="Ask about the fridge, cleaning, work - or route to Claude Code, Codex, HomeMind..." rows="1"></textarea>
-          <button type="submit" id="chatSend">Send</button>
+        <form id="chatForm" class="chat-input-form">
+          <div id="attachmentChip" class="attachment-chip" hidden>
+            <img id="attachmentThumb" alt="" hidden />
+            <span id="attachmentName"></span>
+            <button type="button" id="attachmentRemove" aria-label="Remove attachment">&times;</button>
+          </div>
+          <div class="chat-input-row">
+            <input type="file" id="attachInput" accept="image/*,.pdf,.txt,.md,.json,.csv,.log" hidden />
+            <button type="button" id="attachBtn" class="icon-btn" aria-label="Attach a file or photo" title="Attach a file or photo">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 7.5 9 15.5a3 3 0 1 0 4.24 4.24l8-8a5 5 0 0 0-7.07-7.07l-8.5 8.5a7 7 0 0 0 9.9 9.9"/></svg>
+            </button>
+            <button type="button" id="micBtn" class="icon-btn" aria-label="Voice input" title="Voice input">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="19" x2="12" y2="22"/><line x1="8" y1="22" x2="16" y2="22"/></svg>
+            </button>
+            <textarea id="chatInput" placeholder="Ask about the fridge, cleaning, work - or route to Claude Code, Codex, HomeMind..." rows="1"></textarea>
+            <button type="submit" id="chatSend">Send</button>
+          </div>
         </form>
       </section>
 

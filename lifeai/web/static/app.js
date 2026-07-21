@@ -82,6 +82,37 @@ function avatarFor(providerKey) {
   return avatar;
 }
 
+function copyIcon() {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.innerHTML =
+    '<rect x="9" y="9" width="12" height="12" rx="2" fill="none" stroke="currentColor" stroke-width="2"/>' +
+    '<path d="M5 15V5a2 2 0 0 1 2-2h10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>';
+  return svg;
+}
+
+function copyButton(getText) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "msg-copy-btn";
+  btn.setAttribute("aria-label", "Copy message");
+  btn.title = "Copy message";
+  btn.appendChild(copyIcon());
+
+  btn.addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText(getText());
+      btn.classList.add("copied");
+      setTimeout(() => btn.classList.remove("copied"), 1200);
+    } catch {
+      // Clipboard API can fail (permissions, non-secure context) --
+      // nothing useful to do but leave the button in its normal state.
+    }
+  });
+
+  return btn;
+}
+
 function addMessage(role, text, options = {}) {
   const fallbackProvider = providerKeyFrom(currentBackend, providerKeyFrom(currentProviderLabel, "internal"));
   const providerKey = role === "user" ? "user" : options.providerKey || providerKeyFrom(text, fallbackProvider);
@@ -100,17 +131,35 @@ function addMessage(role, text, options = {}) {
     bubble.appendChild(label);
   }
 
+  if (options.attachmentPreview) {
+    const { kind, url, filename } = options.attachmentPreview;
+    const chip = document.createElement("div");
+    chip.className = "attachment-chip";
+    if (kind === "image" && url) {
+      const img = document.createElement("img");
+      img.src = url;
+      img.alt = "";
+      chip.appendChild(img);
+    }
+    const name = document.createElement("span");
+    name.textContent = filename;
+    chip.appendChild(name);
+    bubble.appendChild(chip);
+  }
+
   const body = document.createElement("div");
   body.className = "msg-body";
   body.textContent = text;
   bubble.appendChild(body);
 
+  const copyBtn = role === "user" || role === "assistant" ? copyButton(() => text) : null;
+
   if (role === "user") {
-    row.append(bubble, avatarFor(providerKey));
+    row.append(...(copyBtn ? [copyBtn] : []), bubble, avatarFor(providerKey));
   } else if (role === "system-note") {
     row.appendChild(bubble);
   } else {
-    row.append(avatarFor(providerKey), bubble);
+    row.append(avatarFor(providerKey), bubble, ...(copyBtn ? [copyBtn] : []));
   }
 
   chatLog.appendChild(row);
@@ -163,6 +212,117 @@ chatInput.addEventListener("keydown", (e) => {
     chatForm.requestSubmit();
   }
 });
+
+// ---- voice input ------------------------------------------------------------
+
+const micBtn = $("#micBtn");
+const SpeechRecognitionImpl = window.SpeechRecognition || window.webkitSpeechRecognition;
+let recognition = null;
+let recognizing = false;
+
+if (SpeechRecognitionImpl) {
+  recognition = new SpeechRecognitionImpl();
+  recognition.continuous = false;
+  recognition.interimResults = false;
+  recognition.lang = navigator.language || "en-US";
+
+  recognition.addEventListener("result", (event) => {
+    const transcript = Array.from(event.results)
+      .map((r) => r[0].transcript)
+      .join(" ")
+      .trim();
+    if (!transcript) return;
+    chatInput.value = chatInput.value ? `${chatInput.value} ${transcript}` : transcript;
+    chatInput.dispatchEvent(new Event("input"));
+  });
+  recognition.addEventListener("end", () => {
+    recognizing = false;
+    micBtn.classList.remove("recording");
+  });
+  recognition.addEventListener("error", () => {
+    recognizing = false;
+    micBtn.classList.remove("recording");
+  });
+
+  micBtn.addEventListener("click", () => {
+    if (recognizing) {
+      recognition.stop();
+      return;
+    }
+    recognizing = true;
+    micBtn.classList.add("recording");
+    try {
+      recognition.start();
+    } catch {
+      recognizing = false;
+      micBtn.classList.remove("recording");
+    }
+  });
+} else {
+  // Web Speech API needs a secure context (HTTPS/localhost) and browser
+  // support -- degrade to a disabled button with an explanation rather
+  // than a mysteriously non-functional one.
+  micBtn.disabled = true;
+  micBtn.title = "Voice input isn't available (needs HTTPS and browser support)";
+}
+
+// ---- file/photo attachment --------------------------------------------------
+
+const attachBtn = $("#attachBtn");
+const attachInput = $("#attachInput");
+const attachmentChip = $("#attachmentChip");
+const attachmentThumb = $("#attachmentThumb");
+const attachmentName = $("#attachmentName");
+const attachmentRemove = $("#attachmentRemove");
+
+let pendingAttachment = null; // {path, kind, mime_type, filename} from /api/upload
+let pendingAttachmentPreviewUrl = null; // local object URL, for showing the image before/after send
+
+function clearAttachment() {
+  pendingAttachment = null;
+  attachmentChip.hidden = true;
+  attachmentThumb.hidden = true;
+  attachmentThumb.removeAttribute("src");
+  if (pendingAttachmentPreviewUrl) {
+    URL.revokeObjectURL(pendingAttachmentPreviewUrl);
+    pendingAttachmentPreviewUrl = null;
+  }
+}
+
+attachBtn.addEventListener("click", () => attachInput.click());
+
+attachInput.addEventListener("change", async () => {
+  const file = attachInput.files[0];
+  attachInput.value = ""; // allow re-selecting the same file later
+  if (!file) return;
+
+  clearAttachment();
+  attachmentChip.hidden = false;
+  attachmentName.textContent = `Uploading ${file.name}...`;
+
+  const formData = new FormData();
+  formData.append("file", file);
+
+  try {
+    const res = await fetch("/api/upload", { method: "POST", body: formData });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || `Upload failed (${res.status})`);
+    }
+    pendingAttachment = await res.json();
+    attachmentName.textContent = pendingAttachment.filename;
+    if (pendingAttachment.kind === "image") {
+      pendingAttachmentPreviewUrl = URL.createObjectURL(file);
+      attachmentThumb.src = pendingAttachmentPreviewUrl;
+      attachmentThumb.hidden = false;
+    }
+  } catch (err) {
+    addMessage("error", "Attachment upload failed: " + err.message);
+    clearAttachment();
+  }
+});
+
+attachmentRemove.addEventListener("click", clearAttachment);
 
 function startStatusIndicator() {
   // A small always-at-the-bottom ticker showing just elapsed time, so a
@@ -218,12 +378,22 @@ function renderChatResponse(data) {
 chatForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   const text = chatInput.value.trim();
-  if (!text) return;
+  const attachment = pendingAttachment;
+  if (!text && !attachment) return;
 
-  addMessage("user", text);
+  addMessage("user", text, {
+    attachmentPreview: attachment
+      ? { kind: attachment.kind, url: pendingAttachmentPreviewUrl, filename: attachment.filename }
+      : undefined,
+  });
   chatInput.value = "";
   chatInput.style.height = "auto";
   chatSend.disabled = true;
+  // Attachment preview URL now belongs to the message bubble that was just
+  // rendered (its <img> already picked it up) -- don't revoke it, just stop
+  // tracking it here so clearAttachment() below doesn't tear it down.
+  pendingAttachmentPreviewUrl = null;
+  clearAttachment();
 
   const status = startStatusIndicator();
 
@@ -231,7 +401,7 @@ chatForm.addEventListener("submit", async (e) => {
     const res = await fetch("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message: text }),
+      body: JSON.stringify({ message: text, attachment: attachment || undefined }),
     });
 
     if (!res.ok || !res.body) {

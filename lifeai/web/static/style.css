@@ -355,12 +355,19 @@ h2 {
   color: #ffd5d1;
 }
 
-.chat-input-row {
+.chat-input-form {
   display: flex;
-  gap: 10px;
-  padding: 16px 26px 22px;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 26px 22px;
   border-top: 1px solid var(--border);
   background: rgba(24, 27, 32, 0.88);
+}
+
+.chat-input-row {
+  display: flex;
+  gap: 8px;
+  align-items: flex-end;
 }
 
 .chat-input-row textarea {
@@ -381,8 +388,9 @@ h2 {
   box-shadow: 0 0 0 3px rgba(63, 199, 181, 0.15);
 }
 
-.chat-input-row button {
+#chatSend {
   min-width: 84px;
+  height: 46px;
   background: var(--accent);
   border: none;
   color: #061815;
@@ -392,8 +400,133 @@ h2 {
   font-weight: 800;
 }
 
-.chat-input-row button:hover { background: #56d8c8; }
-.chat-input-row button:disabled { opacity: 0.5; cursor: default; }
+#chatSend:hover { background: #56d8c8; }
+#chatSend:disabled { opacity: 0.5; cursor: default; }
+
+/* Attach/mic -- small square icon buttons, distinct from the send pill. */
+.icon-btn {
+  flex: 0 0 auto;
+  width: 46px;
+  height: 46px;
+  display: grid;
+  place-items: center;
+  background: var(--panel-soft);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.icon-btn svg { width: 19px; height: 19px; }
+
+.icon-btn:hover {
+  color: var(--text);
+  border-color: var(--border-soft);
+}
+
+.icon-btn.active {
+  color: #061815;
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+/* Mic listening state -- a soft pulse so it's obvious recording is live. */
+.icon-btn.recording {
+  color: #fff;
+  background: var(--danger);
+  border-color: var(--danger);
+  animation: mic-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes mic-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(255, 118, 109, 0.5); }
+  50% { box-shadow: 0 0 0 8px rgba(255, 118, 109, 0); }
+}
+
+/* Pending-attachment preview, shown above the input row until sent/removed. */
+.attachment-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  align-self: flex-start;
+  max-width: 100%;
+  padding: 6px 10px;
+  background: var(--panel-soft);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+/* The [hidden] attribute and this class have equal CSS specificity, and
+   this stylesheet loads after the browser's UA stylesheet -- without this,
+   `display: inline-flex` above wins the cascade and the element stays
+   visible even while .hidden is true in JS. Needs the extra attribute
+   selector for higher specificity to actually win back over. */
+.attachment-chip[hidden] {
+  display: none;
+}
+
+.attachment-chip img {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  object-fit: cover;
+}
+
+.attachment-chip span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 220px;
+}
+
+.attachment-chip button {
+  background: transparent;
+  border: none;
+  color: var(--text-dim);
+  cursor: pointer;
+  font-size: 16px;
+  line-height: 1;
+  padding: 0 2px;
+}
+
+.attachment-chip button:hover { color: var(--danger); }
+
+/* Copy button on message bubbles -- hidden until hover/focus so it doesn't
+   clutter every message at rest, but still reachable via keyboard. */
+.msg-copy-btn {
+  flex: 0 0 auto;
+  width: 26px;
+  height: 26px;
+  display: grid;
+  place-items: center;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: var(--text-dim);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.msg-copy-btn svg { width: 14px; height: 14px; }
+
+.msg-row:hover .msg-copy-btn,
+.msg-copy-btn:focus-visible {
+  opacity: 1;
+}
+
+.msg-copy-btn:hover {
+  color: var(--text);
+  border-color: var(--border-soft);
+  background: var(--panel-soft);
+}
+
+.msg-copy-btn.copied {
+  opacity: 1;
+  color: var(--accent);
+}
 
 /* ---- cards / lists ---- */
 
@@ -565,8 +698,8 @@ h2 {
     flex-basis: 32px;
   }
 
-  .chat-input-row {
-    padding: 12px 14px 16px;
+  .chat-input-form {
+    padding: 10px 14px 16px;
   }
 
   .view {
