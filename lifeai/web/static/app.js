@@ -329,21 +329,23 @@ attachInput.addEventListener("change", async () => {
 attachmentRemove.addEventListener("click", clearAttachment);
 
 function startStatusIndicator() {
-  // A small always-at-the-bottom ticker showing just elapsed time, so a
-  // 10-60s Claude Code/Codex call doesn't look like the app has frozen.
-  // Deliberately does NOT show progress-line content itself -- each "line"
-  // event from the backend is appended as its own permanent chat message
-  // (see the submit handler below), since for relay-routed messages
-  // (Claude Code/Codex/HomeMind) that IS the actual reply text, not just
-  // bookkeeping -- it must stay in the log, not get discarded when this
-  // indicator is removed.
+  // A small always-at-the-bottom ticker showing live progress ("[Routing to
+  // Codex]", "[Claude] Waiting for response to start...") plus elapsed time
+  // -- so a 10-60s Claude Code/Codex call shows what's actually happening
+  // instead of either a frozen-looking silence or, worse, each transient
+  // status line piling up as its own permanent chat bubble (that clutter
+  // was the actual complaint this replaced: every routing/session/command
+  // notice was staying in the log forever). Progress text lives ONLY here
+  // and is discarded with the ticker -- only genuine reply content (the
+  // "line" event, unmarked at the source) becomes a permanent message.
   const row = addMessage("system-note", "Working... 0s");
   const body = row.querySelector(".msg-body") || row;
   const startedAt = Date.now();
+  let lastLine = "";
 
   const render = () => {
     const elapsed = Math.round((Date.now() - startedAt) / 1000);
-    body.textContent = `Working... ${elapsed}s`;
+    body.textContent = lastLine ? `${lastLine} (${elapsed}s)` : `Working... ${elapsed}s`;
   };
   const timer = setInterval(() => {
     render();
@@ -351,6 +353,11 @@ function startStatusIndicator() {
   }, 1000);
 
   return {
+    setLine(text) {
+      lastLine = text;
+      render();
+      chatLog.scrollTop = chatLog.scrollHeight;
+    },
     pin() {
       // Re-append to move it after whatever message was just added, so it
       // stays visually pinned at the bottom of the log while lines stream in.
@@ -444,10 +451,15 @@ chatForm.addEventListener("submit", async (e) => {
 
         const event = JSON.parse(dataLine.slice(6));
 
-        if (event.type === "line") {
-          // For relay-routed messages (Claude Code/Codex/HomeMind) this IS
-          // the actual reply content, not just bookkeeping -- must be kept
-          // as a real message, not just flashed in a transient status row.
+        if (event.type === "progress") {
+          // Transient status ("[Routing to Codex]", "[Claude] Pasting
+          // message...") -- shown live in the ticker only, never persisted.
+          status.setLine(event.payload);
+        } else if (event.type === "line") {
+          // Unmarked at the source, so this IS actual reply content (for
+          // relay-routed messages, that's the only way the answer arrives --
+          // handle_user_message returns reply=None in that case). Must be
+          // kept as a real message, not just flashed in the status row.
           addMessage("assistant", event.payload);
           status.pin();
         } else if (event.type === "error") {

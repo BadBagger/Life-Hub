@@ -35,7 +35,7 @@ from ..chat import (
 )
 from ..cli import DEFAULT_DATABASE, _build_provider_pool
 from ..providers.provider_pool import ProviderExhaustedError
-from ..relay import RelaySession
+from ..relay import PROGRESS_MARKER, RelaySession
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 DEFAULT_AUTH_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "auth.json"
@@ -391,7 +391,15 @@ def create_app(
             events: queue.Queue[tuple[str, Any]] = queue.Queue()
 
             def _print(line: str) -> None:
-                events.put(("line", line))
+                # See relay.PROGRESS_MARKER -- transient status ("[Routing to
+                # Codex]", "[Claude] Waiting for response to start...") is
+                # tagged so it can go to a live-updating ticker on the client
+                # instead of becoming a permanent chat bubble. Everything
+                # else (actual replies, real errors) persists as before.
+                if line.startswith(PROGRESS_MARKER):
+                    events.put(("progress", line[len(PROGRESS_MARKER):]))
+                else:
+                    events.put(("line", line))
 
             def worker() -> None:
                 with state.lock:

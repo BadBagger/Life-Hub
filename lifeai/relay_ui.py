@@ -19,6 +19,8 @@ import subprocess
 import time
 from typing import Callable
 
+from .relay import _progress
+
 # pywinauto's UIA backend reports window rectangles in real physical pixels.
 # pyautogui/PIL screenshot+click calls follow the *process's* DPI-awareness
 # setting — if this process isn't marked DPI-aware, Windows silently scales
@@ -85,7 +87,7 @@ def _find_window():
 
 
 def _launch_claude(*, print_fn: Callable[[str], None]):
-    print_fn("[Claude] Launching Claude desktop app...")
+    _progress(print_fn, "[Claude] Launching Claude desktop app...")
     subprocess.Popen(
         ["cmd", "/c", "start", "", f"shell:AppsFolder\\{_CLAUDE_APP_ID}"],
         shell=False,
@@ -263,12 +265,12 @@ def _locate_input_via_vision(win, *, print_fn: Callable[[str], None]):
         resp.raise_for_status()
         raw = resp.json().get("response", "")
     except Exception as exc:
-        print_fn(f"[Claude] Vision locate failed ({exc}); falling back.")
+        _progress(print_fn, f"[Claude] Vision locate failed ({exc}); falling back.")
         return None
 
     match = _re.search(r"\{[^{}]*\}", raw)
     if not match:
-        print_fn(f"[Claude] Vision gave no usable coordinates: {raw[:120]!r}")
+        _progress(print_fn, f"[Claude] Vision gave no usable coordinates: {raw[:120]!r}")
         return None
     try:
         data = _json.loads(match.group(0))
@@ -286,7 +288,7 @@ def _locate_input_via_vision(win, *, print_fn: Callable[[str], None]):
     r = win.rectangle()
     screen_x = r.left + int(orig_x)
     screen_y = r.top + int(orig_y)
-    print_fn(f"[Claude] Vision located input at ({screen_x}, {screen_y})")
+    _progress(print_fn, f"[Claude] Vision located input at ({screen_x}, {screen_y})")
     return (screen_x, screen_y)
 
 
@@ -363,7 +365,7 @@ def _focus_and_click_input(win, *, print_fn: Callable[[str], None]) -> bool:
             cy = (cr.top + cr.bottom) // 2
             pyautogui.click(cx, cy)
             time.sleep(0.3)
-            print_fn(f"[Claude] Clicked input via UIA control at ({cx}, {cy})")
+            _progress(print_fn, f"[Claude] Clicked input via UIA control at ({cx}, {cy})")
             return True
         except Exception:
             pass
@@ -374,7 +376,7 @@ def _focus_and_click_input(win, *, print_fn: Callable[[str], None]) -> bool:
     cy = r.bottom - _INPUT_OFFSET_PX
     pyautogui.click(cx, cy)
     time.sleep(0.3)
-    print_fn(f"[Claude] Clicked input at pixel fallback ({cx}, {cy}), -{_INPUT_OFFSET_PX}px from bottom")
+    _progress(print_fn, f"[Claude] Clicked input at pixel fallback ({cx}, {cy}), -{_INPUT_OFFSET_PX}px from bottom")
     return True
 
 
@@ -436,7 +438,7 @@ def _wait_for_response(
         return [c for c in chunks if len(c) > 30 and not _NOISE_RE.match(c)]
 
     # Phase 1 — wait for ANY new content to appear (response starts).
-    print_fn("[Claude] Waiting for response to start...")
+    _progress(print_fn, "[Claude] Waiting for response to start...")
     deadline_start = time.time() + _GROWTH_TIMEOUT
     while time.time() < deadline_start:
         time.sleep(_STREAM_POLL)
@@ -449,7 +451,7 @@ def _wait_for_response(
         return ""
 
     # Phase 2 — wait for it to stop changing (streaming done).
-    print_fn("[Claude] Response started, waiting for completion...")
+    _progress(print_fn, "[Claude] Response started, waiting for completion...")
     last_new: list[str] = []
     stable_count = 0
     deadline_done = time.time() + _MAX_WAIT
@@ -515,7 +517,7 @@ def send_and_receive(
     import pyautogui
     pyautogui.FAILSAFE = False
 
-    print_fn("[Claude] Finding Claude window...")
+    _progress(print_fn, "[Claude] Finding Claude window...")
     win = _ensure_window(print_fn=print_fn)
     if win is None:
         print_fn("[Claude] Could not open Claude desktop app.")
@@ -524,11 +526,11 @@ def send_and_receive(
     # Snapshot BEFORE sending so we can diff out old content.
     before_chunks = _snapshot_chunks(win)
     before_set    = set(before_chunks)
-    print_fn(f"[Claude] Baseline: {len(before_chunks)} text chunks in window.")
+    _progress(print_fn, f"[Claude] Baseline: {len(before_chunks)} text chunks in window.")
 
     # Click the input and send.
     _focus_and_click_input(win, print_fn=print_fn)
-    print_fn("[Claude] Pasting message...")
+    _progress(print_fn, "[Claude] Pasting message...")
     _paste_message(message, win)
 
     # Wait for and extract the response.

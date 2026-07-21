@@ -38,6 +38,31 @@ from pathlib import Path
 from typing import Callable
 
 # ---------------------------------------------------------------------------
+# Progress vs. content
+# ---------------------------------------------------------------------------
+#
+# Every backend reports two different kinds of thing through print_fn:
+# transient progress ("[Routing to Codex]", "[Claude] Waiting for response to
+# start...") and the actual reply. Both used to look identical to callers --
+# a plain string -- which forced a bad choice: either drop progress entirely
+# (silent multi-second wait) or persist it (permanent clutter, one bubble per
+# status line, exactly what it looked like piling up in the screenshot that
+# prompted this). PROGRESS_MARKER lets a caller tell the two apart: prefix a
+# line with it to mean "transient -- show it live, never persist it". A
+# consuming layer (server.py's SSE stream) strips the marker and routes
+# marked lines to a live-updating status ticker instead of the permanent
+# chat log; unmarked lines (actual replies, real errors) are persisted as
+# before. The terminal REPL doesn't do this stripping -- print(marker + text)
+# just shows the marker's raw characters, an acceptable minor cosmetic
+# artifact in the less-used terminal path.
+PROGRESS_MARKER = "\x00PROGRESS\x00"
+
+
+def _progress(print_fn: Callable[[str], None], text: str) -> None:
+    print_fn(PROGRESS_MARKER + text)
+
+
+# ---------------------------------------------------------------------------
 # Paths
 # ---------------------------------------------------------------------------
 
@@ -293,7 +318,7 @@ def _run_claude_code(
         message,
     ]
 
-    print_fn(f"[Claude Code | session {session.claude_session_id[:8]}...]")
+    _progress(print_fn, f"[Claude Code | session {session.claude_session_id[:8]}...]")
     _stream_subprocess(cmd, cwd=session.work_dir, print_fn=print_fn, parser=_parse_claude_json)
 
 
@@ -329,7 +354,7 @@ def _parse_claude_json(line: str, print_fn: Callable[[str], None]) -> None:
             elif block_type == "tool_use":
                 name = block.get("name", "tool")
                 summary = _shorten(json.dumps(block.get("input", {})), 120)
-                print_fn(f"[Claude Code] using {name}: {summary}")
+                _progress(print_fn, f"[Claude Code] using {name}: {summary}")
     elif event.get("type") == "result" and event.get("is_error"):
         result = event.get("result", "unknown")
         if "not logged in" in result.lower() or "login" in result.lower():
@@ -358,14 +383,14 @@ def _run_codex(
     npx = _resolve_windows_shim("npx")
     if not session.codex_session_id:
         cmd = [npx, "--yes", "@openai/codex", "exec", "--json", message]
-        print_fn("[Codex | starting new session...]")
+        _progress(print_fn, "[Codex | starting new session...]")
     else:
         cmd = [
             npx, "--yes", "@openai/codex",
             "exec", "resume", session.codex_session_id,
             "--json", message,
         ]
-        print_fn(f"[Codex | session {session.codex_session_id[:8]}...]")
+        _progress(print_fn, f"[Codex | session {session.codex_session_id[:8]}...]")
 
     captured_id: list[str] = []
 
@@ -376,7 +401,7 @@ def _run_codex(
 
     if captured_id and not session.codex_session_id:
         session.codex_session_id = captured_id[0]
-        print_fn(f"[Codex session started: {session.codex_session_id[:8]}...]")
+        _progress(print_fn, f"[Codex session started: {session.codex_session_id[:8]}...]")
 
 
 def _parse_codex_jsonl(
@@ -438,7 +463,7 @@ def _parse_codex_jsonl(
         item = event.get("item") or {}
         if item.get("type") == "command_execution":
             command = _shorten(item.get("command", ""), 160)
-            print_fn(f"[Codex] $ {command}")
+            _progress(print_fn, f"[Codex] $ {command}")
         return
 
     if event_type == "item.completed":
@@ -452,16 +477,16 @@ def _parse_codex_jsonl(
         if item_type == "command_execution":
             exit_code = item.get("exit_code")
             if exit_code == 0:
-                print_fn("[Codex] ✓ command finished")
+                _progress(print_fn, "[Codex] ✓ command finished")
             else:
                 output = _shorten(item.get("aggregated_output", ""), 200)
-                print_fn(f"[Codex] ✗ command exited {exit_code}: {output}")
+                _progress(print_fn, f"[Codex] ✗ command exited {exit_code}: {output}")
             return
 
         # Unknown/future item types (patch application, file edits, etc.) --
         # still surface something rather than going silent on real work.
         if item_type and item_type != "agent_message":
-            print_fn(f"[Codex] {item_type} done")
+            _progress(print_fn, f"[Codex] {item_type} done")
         return
 
     if event_type == "error":
@@ -529,7 +554,7 @@ def _run_homemind(
         return
 
     cmd = [sys.executable, "-m", "homemind", *args]
-    print_fn(f"[HomeMind] Running: homemind {' '.join(args)}")
+    _progress(print_fn, f"[HomeMind] Running: homemind {' '.join(args)}")
     _stream_subprocess(cmd, cwd=HOMEMIND_ROOT, print_fn=print_fn, parser=_parse_homemind)
 
 
@@ -638,7 +663,7 @@ def route_and_dispatch(
 
     if destination == "internal":
         if session.backend != "internal":
-            print_fn(f"[Leaving {session.backend} session — back to life hub]")
+            _progress(print_fn, f"[Leaving {session.backend} session — back to life hub]")
         session.backend = "internal"
         return False
 
@@ -649,7 +674,7 @@ def route_and_dispatch(
             "codex": "Codex",
             "homemind": "HomeMind",
         }
-        print_fn(f"[Routing to {labels.get(destination, destination)}]")
+        _progress(print_fn, f"[Routing to {labels.get(destination, destination)}]")
 
     if destination == "claude_code":
         _run_claude_code(message, session, print_fn=print_fn)
