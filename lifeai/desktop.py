@@ -37,6 +37,32 @@ def _lan_ip() -> str:
         s.close()
 
 
+def _tailscale_ip() -> str | None:
+    """This machine's Tailscale IP, if Tailscale is installed and running.
+
+    The LAN IP only works when the phone is on the same home wifi -- off
+    that network it's a private address the phone simply can't route to.
+    A Tailscale IP is reachable from anywhere the phone has a connection
+    (it's a private mesh VPN, not a public exposure), so when available
+    it's the "works away from home" alternative to the LAN URL below.
+    Silently returns None if Tailscale isn't installed/running rather
+    than failing the whole startup over an optional feature.
+    """
+    import subprocess
+
+    try:
+        result = subprocess.run(
+            ["tailscale", "ip", "-4"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        return None
+    ip = result.stdout.strip()
+    return ip if result.returncode == 0 and ip else None
+
+
 def _is_port_free(port: int) -> bool:
     """Test-bind on 0.0.0.0, matching uvicorn's actual bind target below.
 
@@ -122,9 +148,12 @@ def main(*, database: Path | None = None, port: int = DEFAULT_PORT) -> int:
         return 1
 
     lan_ip = _lan_ip()
+    tailscale_ip = _tailscale_ip()
     print("Life Hub desktop window starting…")
     print(f"  On this PC:    http://127.0.0.1:{chosen_port}")
     print(f"  On your phone: http://{lan_ip}:{chosen_port}  (same wifi network)")
+    if tailscale_ip:
+        print(f"  Away from home: http://{tailscale_ip}:{chosen_port}  (via Tailscale, works anywhere)")
     print(f"  PIN (for phone access only): {app.state.lifehub.pin}")
 
     webview.create_window(

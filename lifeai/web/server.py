@@ -392,8 +392,16 @@ def create_app(
 def run(*, host: str = "127.0.0.1", port: int = 8791, database: Path | None = None) -> None:
     import uvicorn
 
+    from ..desktop import _tailscale_ip  # lazy import -- avoids a module-load-time circular import
+
     app = create_app(database=database)
     state: _AppState = app.state.lifehub
     print(f"Life Hub running at http://{host}:{port}  (Ctrl+C to stop)", file=sys.stderr)
+    tailscale_ip = _tailscale_ip()
+    if tailscale_ip:
+        print(
+            f"Away from home: http://{tailscale_ip}:{port}  (via Tailscale, works anywhere)",
+            file=sys.stderr,
+        )
     print(f"PIN: {state.pin}", file=sys.stderr)
     uvicorn.run(app, host=host, port=port, log_level="warning")
