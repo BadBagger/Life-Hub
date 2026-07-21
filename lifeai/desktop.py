@@ -147,13 +147,30 @@ def _is_port_free(port: int) -> bool:
         s.close()
 
 
-def _find_free_port(preferred: int, *, attempts: int = 20) -> int:
+def _find_free_port(
+    preferred: int,
+    *,
+    attempts: int = 20,
+    retry_preferred_for: float = 5.0,
+) -> int:
     """Return `preferred` if free, otherwise the next free port after it.
 
-    Scanning forward (rather than picking a random port) keeps the port
-    stable and predictable across runs whenever the preferred one is free,
-    which is the common case.
+    Bookmarked/home-screen URLs bake in a specific port -- silently
+    drifting to a different one on every relaunch breaks them. The most
+    common reason the preferred port looks busy is entirely transient: the
+    previous Life Hub instance is still finishing shutdown (or, on
+    Windows, the OS hasn't released the socket from TIME_WAIT yet) at the
+    exact moment this check runs. So before treating it as genuinely
+    taken and moving on, retry the preferred port for a few seconds --
+    long enough to ride out that common case -- and only fall back to
+    scanning forward for a different port if it's still busy after that.
     """
+    deadline = time.time() + retry_preferred_for
+    while time.time() < deadline:
+        if _is_port_free(preferred):
+            return preferred
+        time.sleep(0.3)
+
     for port in range(preferred, preferred + attempts):
         if _is_port_free(port):
             return port
