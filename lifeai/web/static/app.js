@@ -22,10 +22,13 @@ const chatSend = $("#chatSend");
 
 const PROVIDERS = {
   internal: { label: "Life Hub", initials: "LH", image: "/static/assets/life-hub-bot.png" },
-  codex: { label: "Codex", initials: "Cx" },
-  claude: { label: "Claude", initials: "Cl" },
+  // Codex has no distinct public mark of its own (verified against Simple
+  // Icons) -- it's an OpenAI product, so it reuses the OpenAI mark, same as
+  // Codex's own real-world branding does.
+  codex: { label: "Codex", initials: "Cx", image: "/static/assets/openai.svg" },
+  claude: { label: "Claude", initials: "Cl", image: "/static/assets/claude.svg" },
   homemind: { label: "HomeMind", initials: "Hm", image: "/static/assets/life-hub-bot.png" },
-  openai: { label: "OpenAI", initials: "Ai" },
+  openai: { label: "OpenAI", initials: "Ai", image: "/static/assets/openai.svg" },
   user: { label: "You", initials: "You" },
 };
 
@@ -57,6 +60,7 @@ function avatarFor(providerKey) {
     const img = document.createElement("img");
     img.src = provider.image;
     img.alt = "";
+    if (provider.image.endsWith(".svg")) img.classList.add("brand-icon");
     avatar.appendChild(img);
   } else {
     avatar.textContent = provider.initials;

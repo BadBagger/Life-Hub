@@ -201,6 +201,19 @@ h2 {
   object-fit: cover;
 }
 
+/* Simple Icons brand marks (Claude/OpenAI) are monochrome black-on-
+   transparent SVGs -- invisible directly on this dark pill background, so
+   they get a small white disc behind them, same treatment used elsewhere
+   for partner-logo badges on dark UI. */
+.agent-pill img.brand-icon {
+  width: 15px;
+  height: 15px;
+  object-fit: contain;
+  background: #fff;
+  padding: 3px;
+  box-sizing: content-box;
+}
+
 .agent-pill.active {
   color: var(--text);
   border-color: rgba(63, 199, 181, 0.56);
@@ -258,6 +271,19 @@ h2 {
   width: 100%;
   height: 100%;
   object-fit: cover;
+}
+
+/* Same reasoning as .agent-pill img.brand-icon above -- monochrome SVG
+   marks need a light backing and to stay whole (contain, not cover) rather
+   than being cropped like the bot photo avatar is. */
+.avatar img.brand-icon {
+  width: 62%;
+  height: 62%;
+  object-fit: contain;
+  background: #fff;
+  border-radius: 50%;
+  padding: 7px;
+  box-sizing: content-box;
 }
 
 .avatar-user {
