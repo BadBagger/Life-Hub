@@ -375,6 +375,17 @@ def create_app(
     def index() -> FileResponse:
         return FileResponse(STATIC_DIR / "index.html")
 
+    # Must be served from "/" (not "/static/service-worker.js") -- a service
+    # worker's default scope is the directory of its own URL, so serving it
+    # from under /static/ would only ever let it control /static/* requests,
+    # not the app shell at "/" that actually needs it for PWA installability.
+    @app.get("/service-worker.js")
+    def service_worker() -> FileResponse:
+        return FileResponse(
+            STATIC_DIR / "service-worker.js",
+            media_type="application/javascript",
+        )
+
     return app
 
 

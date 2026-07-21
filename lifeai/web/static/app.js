@@ -1,6 +1,19 @@
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => document.querySelectorAll(sel);
 
+// ---- PWA install support ----------------------------------------------------
+// Registering a service worker is one of Chrome's PWA installability
+// criteria (alongside the manifest link in index.html) -- without it,
+// "Add to Home Screen" on Android gives a plain bookmark shortcut instead
+// of a standalone app icon with no browser chrome.
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("/service-worker.js").catch(() => {
+      // Non-fatal -- the app still works fine as a regular page without it.
+    });
+  });
+}
+
 // ---- navigation ----------------------------------------------------------
 
 $$(".nav-item").forEach((btn) => {
