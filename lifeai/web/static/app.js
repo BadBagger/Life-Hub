@@ -16,14 +16,18 @@ if ("serviceWorker" in navigator) {
 
 // ---- navigation ----------------------------------------------------------
 
+function switchView(viewName) {
+  const target = $(`#view-${viewName}`);
+  if (!target) return false;
+  $$(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === viewName));
+  $$(".view").forEach((v) => v.classList.remove("active"));
+  target.classList.add("active");
+  if (viewName !== "chat") refreshDashboard();
+  return true;
+}
+
 $$(".nav-item").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    $$(".nav-item").forEach((b) => b.classList.remove("active"));
-    $$(".view").forEach((v) => v.classList.remove("active"));
-    btn.classList.add("active");
-    $(`#view-${btn.dataset.view}`).classList.add("active");
-    if (btn.dataset.view !== "chat") refreshDashboard();
-  });
+  btn.addEventListener("click", () => switchView(btn.dataset.view));
 });
 
 // ---- chat -----------------------------------------------------------------
@@ -607,6 +611,27 @@ $("#workForm").addEventListener("submit", async (e) => {
 
 // ---- boot -------------------------------------------------------------------
 
+// Supports the PWA manifest's "shortcuts" entries (long-press the home
+// screen icon on Android): ?view=briefing jumps straight to a tab,
+// ?mic=1 opens chat with voice input already listening -- as close to a
+// press-and-ask home screen action as a web app can get without being
+// the OS's designated assistant app, which isn't something a PWA can be.
+function applyLaunchParams() {
+  const params = new URLSearchParams(location.search);
+  const view = params.get("view");
+  if (view) switchView(view);
+
+  if (params.get("mic") === "1" && recognition && !micBtn.disabled) {
+    // Let the page finish settling before grabbing the mic.
+    setTimeout(() => micBtn.click(), 300);
+  }
+
+  if (params.toString()) {
+    history.replaceState(null, "", location.pathname);
+  }
+}
+
 loadHistory();
 refreshDashboard();
+applyLaunchParams();
 chatInput.focus();
