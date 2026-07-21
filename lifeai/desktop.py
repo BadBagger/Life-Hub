@@ -38,9 +38,18 @@ def _lan_ip() -> str:
 
 
 def _is_port_free(port: int) -> bool:
+    """Test-bind on 0.0.0.0, matching uvicorn's actual bind target below.
+
+    Binding to "127.0.0.1" here instead would give a false "free" verdict
+    on Windows: a specific-address bind can succeed even while another
+    process already holds the wildcard (0.0.0.0) address on the same port,
+    since Windows doesn't treat those as conflicting the way POSIX does.
+    That mismatch let this check pass right before uvicorn's real 0.0.0.0
+    bind failed with WinError 10048.
+    """
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        s.bind(("127.0.0.1", port))
+        s.bind(("0.0.0.0", port))
         return True
     except OSError:
         return False
