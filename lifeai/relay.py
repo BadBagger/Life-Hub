@@ -465,6 +465,15 @@ def _stream_subprocess(
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            # Codex CLI's `exec` announces "Reading additional input from
+            # stdin..." and blocks until stdin hits EOF before it starts
+            # working. In an interactive terminal that EOF happens quickly;
+            # inherited from a GUI-launched process (pywebview -> uvicorn ->
+            # this subprocess) it never arrives, so the whole relay hangs
+            # forever with no output and no error. DEVNULL gives it an
+            # immediate EOF, matching how a terminal session naturally ends up
+            # behaving.
+            stdin=subprocess.DEVNULL,
             cwd=str(cwd),
             text=True,
             encoding="utf-8",
