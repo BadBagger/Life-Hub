@@ -582,6 +582,73 @@ h2 {
   }
 }
 
+/* Phone-width: the 760px tier above still stacks a full-size eyebrow +
+   h1 + labeled pill row above the chat, which alone can eat most of a
+   phone screen's height before any actual conversation is visible.
+   Collapse the branding to a single compact strip and shrink the agent
+   pills to icon-only so the chat log gets the space instead. */
+@media (max-width: 480px) {
+  .chat-header {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 12px;
+    gap: 10px;
+  }
+
+  .chat-header .eyebrow {
+    display: none;
+  }
+
+  .chat-header h1 {
+    font-size: 15px;
+  }
+
+  .agent-strip {
+    gap: 5px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+  }
+
+  .agent-pill {
+    min-height: 26px;
+    padding: 4px;
+    gap: 0;
+  }
+
+  /* Text label hidden -- the icon plus the .active highlight is enough
+     to identify which backend is selected at this size; the full label
+     is still available via the sidebar's provider-label text. */
+  .agent-pill-label {
+    display: none;
+  }
+
+  .agent-pill img {
+    width: 18px;
+    height: 18px;
+  }
+
+  .agent-pill img.brand-icon {
+    width: 12px;
+    height: 12px;
+    padding: 2px;
+  }
+
+  .sidebar {
+    padding: 6px 8px;
+  }
+
+  .brand {
+    padding: 0 6px 0 2px;
+    font-size: 14px;
+  }
+
+  .nav-item {
+    padding: 7px 9px;
+    font-size: 13px;
+  }
+}
+
 /* ---- scrollbars ---- */
 
 ::-webkit-scrollbar { width: 8px; }
