@@ -16,11 +16,12 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from . import auth
 from .. import db
 from ..chat import (
     DEFAULT_HISTORY_PATH,
@@ -35,6 +36,7 @@ from ..providers.provider_pool import ProviderExhaustedError
 from ..relay import RelaySession
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+DEFAULT_AUTH_PATH = Path(__file__).resolve().parent.parent.parent / "data" / "auth.json"
 
 
 # Request bodies -- these must live at module scope, not nested inside
@@ -70,13 +72,19 @@ class ChatMessage(BaseModel):
     message: str
 
 
+class LoginRequest(BaseModel):
+    pin: str
+
+
 class _AppState:
     """Everything that needs to persist across requests, built once at startup."""
 
-    def __init__(self, *, database: Path, history_path: Path) -> None:
+    def __init__(self, *, database: Path, history_path: Path, auth_path: Path) -> None:
         self.database = database
         self.history_path = history_path
         self.lock = threading.Lock()  # conversation state isn't safe for concurrent requests
+
+        self.pin, self.auth_secret = auth.load_or_create_pin(auth_path)
 
         db.initialize_database(db.connect(database))
 
@@ -98,14 +106,53 @@ class _AppState:
         return db.connect(self.database)
 
 
-def create_app(*, database: Path | None = None, history_path: Path | None = None) -> FastAPI:
+def create_app(
+    *,
+    database: Path | None = None,
+    history_path: Path | None = None,
+    auth_path: Path | None = None,
+) -> FastAPI:
     state = _AppState(
         database=database or DEFAULT_DATABASE,
         history_path=history_path or DEFAULT_HISTORY_PATH,
+        auth_path=auth_path or DEFAULT_AUTH_PATH,
     )
 
     app = FastAPI(title="Life Hub")
     app.state.lifehub = state
+
+    # ---- PIN gate -------------------------------------------------------------
+    # Runs before every request. The server binds 0.0.0.0 so it's reachable
+    # from a phone on the same wifi network -- without this, anyone on that
+    # network gets full read/write access plus the ability to route messages
+    # through Claude Code/Codex/HomeMind (real command execution on this PC).
+
+    @app.middleware("http")
+    async def require_pin(request: Request, call_next):
+        if request.url.path == "/api/login":
+            return await call_next(request)
+
+        cookie = request.cookies.get(auth.COOKIE_NAME)
+        if auth.is_valid_cookie(cookie, state.pin, state.auth_secret):
+            return await call_next(request)
+
+        if request.url.path.startswith("/api/"):
+            return JSONResponse({"detail": "PIN required"}, status_code=401)
+        return HTMLResponse(auth.LOGIN_PAGE_HTML)
+
+    @app.post("/api/login")
+    def login(body: LoginRequest) -> JSONResponse:
+        if not auth.is_correct_pin(body.pin, state.pin):
+            raise HTTPException(401, "Incorrect PIN")
+        response = JSONResponse({"ok": True})
+        response.set_cookie(
+            auth.COOKIE_NAME,
+            auth.cookie_value(state.pin, state.auth_secret),
+            max_age=auth.COOKIE_MAX_AGE,
+            httponly=True,
+            samesite="lax",
+        )
+        return response
 
     # ---- dashboard data -----------------------------------------------------
 
@@ -315,5 +362,7 @@ def run(*, host: str = "127.0.0.1", port: int = 8791, database: Path | None = No
     import uvicorn
 
     app = create_app(database=database)
+    state: _AppState = app.state.lifehub
     print(f"Life Hub running at http://{host}:{port}  (Ctrl+C to stop)", file=sys.stderr)
+    print(f"PIN: {state.pin}", file=sys.stderr)
     uvicorn.run(app, host=host, port=port, log_level="warning")

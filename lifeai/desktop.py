@@ -125,6 +125,7 @@ def main(*, database: Path | None = None, port: int = DEFAULT_PORT) -> int:
     print("Life Hub desktop window starting…")
     print(f"  On this PC:    http://127.0.0.1:{chosen_port}")
     print(f"  On your phone: http://{lan_ip}:{chosen_port}  (same wifi network)")
+    print(f"  PIN: {app.state.lifehub.pin}  (enter this once per device -- it's remembered after)")
 
     webview.create_window(
         "Life Hub",
