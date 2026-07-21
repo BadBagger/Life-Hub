@@ -80,6 +80,24 @@ HOMEMIND_ROOT = Path(
     r"C:\Users\KyleB\Documents\Codex\2026-07-16\system-prompt-homemind-web-improvement-agency"
 )
 
+
+def _resolve_windows_shim(name: str) -> str:
+    """Resolve a command name to its full path, following Windows .cmd shims.
+
+    subprocess.Popen(["npx", ...], shell=False) fails with WinError 2 on
+    Windows: npx is installed as npx.cmd (a batch-file shim, not a real
+    .exe), and CreateProcess -- unlike cmd.exe -- doesn't consult PATHEXT
+    to resolve a bare name to its .cmd/.bat variant. shutil.which() does
+    that resolution (it checks PATHEXT itself), so use its result when
+    available; fall back to the bare name otherwise so behavior degrades
+    to the previous (broken-on-Windows-shims, fine-elsewhere) behavior
+    rather than raising here.
+    """
+    import shutil
+
+    resolved = shutil.which(name)
+    return resolved or name
+
 # ---------------------------------------------------------------------------
 # Routing — explicit override patterns (always respected, no AI needed)
 # ---------------------------------------------------------------------------
@@ -313,12 +331,13 @@ def _run_codex(
     print_fn: Callable[[str], None],
 ) -> None:
     """Send a message to the Codex CLI and stream the response."""
+    npx = _resolve_windows_shim("npx")
     if not session.codex_session_id:
-        cmd = ["npx", "--yes", "@openai/codex", "exec", "--json", message]
+        cmd = [npx, "--yes", "@openai/codex", "exec", "--json", message]
         print_fn("[Codex | starting new session...]")
     else:
         cmd = [
-            "npx", "--yes", "@openai/codex",
+            npx, "--yes", "@openai/codex",
             "exec", "resume", session.codex_session_id,
             "--json", message,
         ]
