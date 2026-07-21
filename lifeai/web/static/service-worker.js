@@ -16,7 +16,7 @@
 // indefinitely, no matter how many times the server-side files are fixed.
 // (Learned the hard way: a real fix shipped and re-verified server-side
 // kept failing on one device because of exactly this.)
-const CACHE_NAME = "lifehub-shell-v3";
+const CACHE_NAME = "lifehub-shell-v4";
 const SHELL_FILES = [
   "/",
   "/static/style.css",

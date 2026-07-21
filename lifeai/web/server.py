@@ -399,7 +399,18 @@ def create_app(
                 if line.startswith(PROGRESS_MARKER):
                     events.put(("progress", line[len(PROGRESS_MARKER):]))
                 else:
-                    events.put(("line", line))
+                    # Include the backend alongside the text, not just in the
+                    # final "done" event: the client only learns the backend
+                    # from "done", which arrives *after* the actual reply
+                    # content for relay-routed messages (their reply IS a
+                    # "line" event, not "done".reply) -- rendering that
+                    # bubble before "done" fires meant it fell back to
+                    # whatever backend the *previous* turn had, mislabeling
+                    # e.g. a Claude Code reply as "Codex" if the prior
+                    # message happened to be routed there. state.relay_
+                    # session.backend is already correct by this point --
+                    # route_and_dispatch sets it before invoking the backend.
+                    events.put(("line", {"text": line, "backend": state.relay_session.backend}))
 
             def worker() -> None:
                 with state.lock:

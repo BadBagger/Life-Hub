@@ -502,7 +502,17 @@ chatForm.addEventListener("submit", async (e) => {
           // relay-routed messages, that's the only way the answer arrives --
           // handle_user_message returns reply=None in that case). Must be
           // kept as a real message, not just flashed in the status row.
-          addMessage("assistant", event.payload);
+          //
+          // event.payload carries {text, backend} rather than a bare string
+          // specifically so this bubble's label is correct immediately --
+          // "done" (which otherwise updates currentBackend) arrives *after*
+          // this event, so without an explicit providerKey here the bubble
+          // would render using whatever backend the *previous* turn had.
+          const lineBackend = event.payload.backend;
+          setBackend(lineBackend);
+          addMessage("assistant", event.payload.text, {
+            providerKey: providerKeyFrom(lineBackend, providerKeyFrom(event.payload.text, "internal")),
+          });
           status.pin();
         } else if (event.type === "error") {
           status.stop();
