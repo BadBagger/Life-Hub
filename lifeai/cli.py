@@ -229,7 +229,7 @@ def command_work_done(args: argparse.Namespace) -> int:
 def command_web(args: argparse.Namespace) -> int:
     from .web.server import run
 
-    run(host=args.host, port=args.port, database=args.database)
+    run(host=args.host, port=args.port, database=args.database, auth_path=args.auth_path)
     return 0
 
 
@@ -326,6 +326,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     web.add_argument("--host", default="127.0.0.1")
     web.add_argument("--port", type=int, default=8791)
+    web.add_argument(
+        "--auth-path",
+        type=Path,
+        default=None,
+        help=(
+            "Where to store the PIN/session secret (default: data/auth.json, "
+            "shared with `lifeai desktop`). Point this at a throwaway path for "
+            "test/dev instances so they don't regenerate the PIN a real "
+            "already-running instance is relying on."
+        ),
+    )
     web.set_defaults(handler=command_web)
 
     desktop = subparsers.add_parser(

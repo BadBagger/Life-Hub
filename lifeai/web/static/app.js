@@ -171,10 +171,24 @@ function addMessage(role, text, options = {}) {
   return row;
 }
 
-async function loadHistory() {
+async function loadHistory(retriesLeft = 1) {
   try {
     const res = await fetch("/api/chat/history");
+
+    // A 401 here means the session cookie is no longer valid (e.g. the PIN
+    // was regenerated since this browser last logged in) -- the cleanest
+    // recovery is just reloading, which re-runs the PIN gate and shows the
+    // login screen properly, instead of surfacing a raw fetch/parse error.
+    if (res.status === 401) {
+      location.reload();
+      return;
+    }
+
     const data = await res.json();
+    if (!res.ok || !Array.isArray(data.messages)) {
+      throw new Error(data.detail || `Unexpected response (${res.status})`);
+    }
+
     chatLog.innerHTML = "";
     setBackend(data.backend);
     for (const m of data.messages) {
@@ -185,6 +199,14 @@ async function loadHistory() {
       }
     }
   } catch (e) {
+    // One quiet retry after a short delay -- covers the common transient
+    // case of loading the page during the ~1-6s window the server takes to
+    // come up after a restart, without immediately showing an alarming
+    // error for something that resolves itself a moment later.
+    if (retriesLeft > 0) {
+      setTimeout(() => loadHistory(retriesLeft - 1), 1500);
+      return;
+    }
     addMessage("error", "Could not load chat history: " + e);
   }
 }

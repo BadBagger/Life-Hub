@@ -480,13 +480,19 @@ def create_app(
     return app
 
 
-def run(*, host: str = "127.0.0.1", port: int = 8791, database: Path | None = None) -> None:
+def run(
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8791,
+    database: Path | None = None,
+    auth_path: Path | None = None,
+) -> None:
     import uvicorn
 
     # Lazy imports -- avoid a module-load-time circular import with desktop.py.
     from ..desktop import _tailscale_ip, start_https_listener
 
-    app = create_app(database=database)
+    app = create_app(database=database, auth_path=auth_path)
     state: _AppState = app.state.lifehub
     print(f"Life Hub running at http://{host}:{port}  (Ctrl+C to stop)", file=sys.stderr)
 
