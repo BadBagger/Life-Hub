@@ -63,6 +63,70 @@ def _tailscale_ip() -> str | None:
     return ip if result.returncode == 0 and ip else None
 
 
+TAILSCALE_CERT_DIR = Path(__file__).resolve().parent.parent / "data" / "tailscale"
+
+
+def _tailscale_hostname() -> str | None:
+    """This machine's Tailscale MagicDNS name (e.g. beast.tailXXXXX.ts.net), if any."""
+    import json
+    import subprocess
+
+    try:
+        result = subprocess.run(
+            ["tailscale", "status", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if result.returncode != 0:
+            return None
+        name = json.loads(result.stdout).get("Self", {}).get("DNSName", "")
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        return None
+    return name.rstrip(".") or None
+
+
+def _ensure_tailscale_cert() -> tuple[str, Path, Path] | None:
+    """Issue/refresh a real trusted HTTPS cert for this device's Tailscale
+    hostname, via `tailscale cert`. Returns (hostname, cert_path, key_path),
+    or None if Tailscale/the HTTPS Certificates feature isn't available --
+    callers should fall back to plain HTTP over the Tailscale IP in that
+    case rather than failing startup over an optional feature.
+
+    Re-running `tailscale cert` on every launch is intentional and cheap:
+    it's how a Let's Encrypt-backed cert (which expires) gets renewed
+    without needing separate scheduled-renewal logic of our own.
+    """
+    import subprocess
+
+    hostname = _tailscale_hostname()
+    if not hostname:
+        return None
+
+    TAILSCALE_CERT_DIR.mkdir(parents=True, exist_ok=True)
+    cert_path = TAILSCALE_CERT_DIR / f"{hostname}.crt"
+    key_path = TAILSCALE_CERT_DIR / f"{hostname}.key"
+
+    try:
+        result = subprocess.run(
+            [
+                "tailscale", "cert",
+                f"--cert-file={cert_path}",
+                f"--key-file={key_path}",
+                hostname,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        return None
+
+    if result.returncode != 0 or not cert_path.is_file() or not key_path.is_file():
+        return None
+    return hostname, cert_path, key_path
+
+
 def _is_port_free(port: int) -> bool:
     """Test-bind on 0.0.0.0, matching uvicorn's actual bind target below.
 
@@ -112,6 +176,42 @@ def _wait_until_serving(port: int, *, timeout: float = 10.0) -> bool:
     return False
 
 
+def start_https_listener(app, *, preferred_port: int) -> tuple[str, int] | None:
+    """Start a second uvicorn listener with a real Tailscale-issued cert,
+    alongside the plain-HTTP one callers already run. Returns (hostname,
+    https_port) on success, or None if Tailscale/HTTPS Certificates isn't
+    available -- callers should fall back to the plain-HTTP Tailscale IP
+    in that case, not fail startup over an optional feature.
+
+    A cert is only valid for the exact hostname it was issued for (here,
+    the Tailscale MagicDNS name), never an IP -- that's why this needs its
+    own listener rather than just adding ssl_* to the existing 0.0.0.0
+    server the desktop app/LAN clients already use over plain HTTP.
+    """
+    import uvicorn
+
+    cert = _ensure_tailscale_cert()
+    if cert is None:
+        return None
+    hostname, cert_path, key_path = cert
+
+    https_port = _find_free_port(preferred_port)
+    config = uvicorn.Config(
+        app,
+        host="0.0.0.0",
+        port=https_port,
+        ssl_certfile=str(cert_path),
+        ssl_keyfile=str(key_path),
+        log_level="warning",
+    )
+    server = uvicorn.Server(config)
+    threading.Thread(target=server.run, daemon=True).start()
+
+    if not _wait_until_serving(https_port, timeout=10.0):
+        return None
+    return hostname, https_port
+
+
 def main(*, database: Path | None = None, port: int = DEFAULT_PORT) -> int:
     import uvicorn
     import webview
@@ -148,12 +248,18 @@ def main(*, database: Path | None = None, port: int = DEFAULT_PORT) -> int:
         return 1
 
     lan_ip = _lan_ip()
-    tailscale_ip = _tailscale_ip()
+    https = start_https_listener(app, preferred_port=chosen_port + 1)
+
     print("Life Hub desktop window starting…")
     print(f"  On this PC:    http://127.0.0.1:{chosen_port}")
     print(f"  On your phone: http://{lan_ip}:{chosen_port}  (same wifi network)")
-    if tailscale_ip:
-        print(f"  Away from home: http://{tailscale_ip}:{chosen_port}  (via Tailscale, works anywhere)")
+    if https:
+        hostname, https_port = https
+        print(f"  Away from home: https://{hostname}:{https_port}  (via Tailscale, works anywhere)")
+    else:
+        tailscale_ip = _tailscale_ip()
+        if tailscale_ip:
+            print(f"  Away from home: http://{tailscale_ip}:{chosen_port}  (via Tailscale, works anywhere)")
     print(f"  PIN (for phone access only): {app.state.lifehub.pin}")
 
     webview.create_window(
