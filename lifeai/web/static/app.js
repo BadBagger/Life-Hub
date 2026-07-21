@@ -6,11 +6,31 @@ const $$ = (sel) => document.querySelectorAll(sel);
 // criteria (alongside the manifest link in index.html) -- without it,
 // "Add to Home Screen" on Android gives a plain bookmark shortcut instead
 // of a standalone app icon with no browser chrome.
+//
+// Chrome only re-checks an installed service worker for updates
+// occasionally (not on every load) -- an app under active development can
+// easily ship several real fixes that never reach an already-installed
+// device because of this. Two things compensate: reg.update() below forces
+// an immediate check on every page load instead of waiting for the
+// browser's own cadence, and the controllerchange listener reloads the
+// page automatically the moment a new service worker actually takes over,
+// so a fix reaches the device on its next load instead of needing a manual
+// "clear site data" from the user.
 if ("serviceWorker" in navigator) {
   window.addEventListener("load", () => {
-    navigator.serviceWorker.register("/service-worker.js").catch(() => {
-      // Non-fatal -- the app still works fine as a regular page without it.
-    });
+    navigator.serviceWorker
+      .register("/service-worker.js")
+      .then((reg) => reg.update())
+      .catch(() => {
+        // Non-fatal -- the app still works fine as a regular page without it.
+      });
+  });
+
+  let swRefreshing = false;
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (swRefreshing) return;
+    swRefreshing = true;
+    location.reload();
   });
 }
 
