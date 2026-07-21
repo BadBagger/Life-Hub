@@ -139,15 +139,18 @@ _STOP_RE = re.compile(
     re.IGNORECASE,
 )
 _SWITCH_CLAUDE_RE = re.compile(
-    r"\b(switch to claude|use claude|claude code please|ask claude)\b",
+    r"\b(switch to claude|use claude|claude code please|ask claude|tell claude|"
+    r"have claude|get claude to)\b",
     re.IGNORECASE,
 )
 _SWITCH_CODEX_RE = re.compile(
-    r"\b(switch to codex|use codex|open codex|ask codex|codex please)\b",
+    r"\b(switch to codex|use codex|open codex|ask codex|codex please|tell codex|"
+    r"have codex|get codex to)\b",
     re.IGNORECASE,
 )
 _SWITCH_HOMEMIND_RE = re.compile(
-    r"\b(switch to homemind|use homemind|ask homemind|open homemind)\b",
+    r"\b(switch to homemind|use homemind|ask homemind|open homemind|tell homemind|"
+    r"have homemind|get homemind to)\b",
     re.IGNORECASE,
 )
 
