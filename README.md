@@ -104,6 +104,28 @@ Model is configurable via `OPENAI_MODEL` (defaults to `gpt-4o-mini` in
 check your account's current models rather than assuming that default is
 still current.
 
+## Routing to Claude Code, Codex, and HomeMind (the relay)
+
+`lifeai/relay.py` classifies each chat message and, for coding/technical
+work, routes it to a real coding agent as a subprocess instead of handling
+it internally — see the routing rules in that file's docstring. Two
+backends:
+
+- **Claude Code** — always tries the headless CLI first (`claude -p
+  --output-format stream-json`), which works with either an existing
+  `claude login` session (your Claude subscription) or `ANTHROPIC_API_KEY`.
+  It only falls back to automating the Claude desktop app's window (visible,
+  slower, needs a local Ollama vision model) if the CLI can't be found or
+  isn't authenticated. To make sure you're on the headless path, run `claude
+  login` once in your own terminal (or set `ANTHROPIC_API_KEY`) and restart
+  Life Hub — you should never see the Claude window pop up after that.
+- **Codex** — `npx @openai/codex exec --json`, needs `@openai/codex`
+  reachable via `npx` and its own separate login/API key configured.
+
+Say "switch to claude" / "switch to codex" (or just describe coding vs.
+mobile-app work) to route explicitly; "stop session" returns to Life Hub's
+own internal tools.
+
 ## Next steps
 
 1. Get the exact names of the fridge/cleaning/workday apps and check what

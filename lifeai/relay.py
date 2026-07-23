@@ -23,6 +23,13 @@ flow back into the hub window without opening a separate terminal.
   Codex:       npx @openai/codex exec [--json] "prompt"
                npx @openai/codex exec resume <id> --json "prompt"
   HomeMind:    python -m homemind <command>
+
+Claude Code always tries the headless CLI subprocess first -- it works
+whether the CLI is authenticated via `claude login` (an existing Claude
+subscription) or ANTHROPIC_API_KEY, since `claude -p` itself resolves
+either. Desktop-app UI automation (relay_ui.py) is only a fallback for
+when the CLI executable can't be found at all, or the subprocess reports
+it isn't authenticated -- never the default path.
 """
 
 from __future__ import annotations
@@ -277,6 +284,16 @@ class RelaySession:
 # Backend: Claude Code CLI
 # ---------------------------------------------------------------------------
 
+_CLAUDE_AUTH_FALLBACK_NOTICE = (
+    "[Claude Code CLI isn't authenticated for headless mode — falling back to "
+    "desktop-app automation for this reply.]\n"
+    "Fix (one-time, in your own terminal, not here): run `claude login` and "
+    "sign in with your Claude account, OR set ANTHROPIC_API_KEY:\n"
+    "  setx ANTHROPIC_API_KEY \"sk-ant-...\"  (get a key at console.anthropic.com)\n"
+    "Once either is done, Claude Code routes headlessly — no window, no automation."
+)
+
+
 def _run_claude_code(
     message: str,
     session: RelaySession,
@@ -287,23 +304,23 @@ def _run_claude_code(
     Send a message to Claude Code.
 
     Strategy:
-    1. If ANTHROPIC_API_KEY is set → use the CLI subprocess (full agentic mode).
-    2. Otherwise → automate the Claude desktop-app window (no API key needed,
-       uses the existing OAuth login from the app).
+    1. Always try the CLI subprocess first (`claude -p`) — it authenticates
+       via whatever the CLI itself already has, `claude login` (subscription
+       OAuth) or ANTHROPIC_API_KEY, so this works without any code here
+       needing to know which one is configured.
+    2. Fall back to automating the Claude desktop-app window only if the CLI
+       executable can't be found, or the subprocess reports it isn't
+       authenticated.
     """
-    if not os.environ.get("ANTHROPIC_API_KEY"):
-        # No API key — fall back to automating the Claude desktop window.
-        from . import relay_ui
-        relay_ui.send_and_receive(message, print_fn=print_fn)
-        return
-
-    # ── subprocess path (requires ANTHROPIC_API_KEY) ─────────────────────────
     exe = CLAUDE_EXE
     if exe is None:
-        print_fn(
-            "[Claude Code not found. Make sure it is installed and either on "
-            "PATH or in C:\\Users\\KyleB\\AppData\\Roaming\\Claude\\claude-code\\]"
+        _progress(
+            print_fn,
+            "[Claude Code CLI not found — using desktop app automation instead. "
+            "Install Claude Code or add it to PATH to enable headless mode.]",
         )
+        from . import relay_ui
+        relay_ui.send_and_receive(message, print_fn=print_fn)
         return
 
     if not session.claude_session_id:
@@ -322,10 +339,33 @@ def _run_claude_code(
     ]
 
     _progress(print_fn, f"[Claude Code | session {session.claude_session_id[:8]}...]")
-    _stream_subprocess(cmd, cwd=session.work_dir, print_fn=print_fn, parser=_parse_claude_json)
+    auth_failed = [False]
+
+    def _mark_auth_failed() -> None:
+        auth_failed[0] = True
+
+    def _parser(line: str, pf: Callable[[str], None]) -> None:
+        _parse_claude_json(line, pf, _mark_auth_failed)
+
+    _stream_subprocess(
+        cmd,
+        cwd=session.work_dir,
+        print_fn=print_fn,
+        parser=_parser,
+        on_auth_failure=_mark_auth_failed,
+    )
+
+    if auth_failed[0]:
+        print_fn(_CLAUDE_AUTH_FALLBACK_NOTICE)
+        from . import relay_ui
+        relay_ui.send_and_receive(message, print_fn=print_fn)
 
 
-def _parse_claude_json(line: str, print_fn: Callable[[str], None]) -> None:
+def _parse_claude_json(
+    line: str,
+    print_fn: Callable[[str], None],
+    on_auth_failure: Callable[[], None],
+) -> None:
     """Extract assistant text and play-by-play progress from a Claude Code
     stream-json event line.
 
@@ -334,11 +374,7 @@ def _parse_claude_json(line: str, print_fn: Callable[[str], None]) -> None:
     (the reply text), tool use shows up as {"type":"tool_use","name":...,
     "input":{...}} -- surfacing those gives a step-by-step activity view
     similar to what Claude Code's own UI shows, instead of a silent wait
-    followed by one final reply. (Not live-verified against this schema the
-    way the Codex parser below was, since no ANTHROPIC_API_KEY is configured
-    in this environment to run a real -p session against -- based on the
-    documented/standard Anthropic content-block format that the existing
-    text-block handling already relies on.)
+    followed by one final reply.
     """
     try:
         event = json.loads(line)
@@ -361,13 +397,7 @@ def _parse_claude_json(line: str, print_fn: Callable[[str], None]) -> None:
     elif event.get("type") == "result" and event.get("is_error"):
         result = event.get("result", "unknown")
         if "not logged in" in result.lower() or "login" in result.lower():
-            print_fn(
-                "[Claude Code: not authenticated for subprocess mode.]\n"
-                "Claude Code's interactive login doesn't carry into background processes.\n"
-                "Fix: set ANTHROPIC_API_KEY as a Windows env var:\n"
-                "  setx ANTHROPIC_API_KEY \"sk-ant-...\"  (in your own terminal, not here)\n"
-                "Get a key at: console.anthropic.com  →  API Keys"
-            )
+            on_auth_failure()
         else:
             print_fn(f"[Claude Code error: {result}]")
 
@@ -581,6 +611,7 @@ def _stream_subprocess(
     cwd: Path,
     print_fn: Callable[[str], None],
     parser: Callable[[str, Callable[[str], None]], None],
+    on_auth_failure: Callable[[], None] | None = None,
 ) -> None:
     """Run cmd, stream stdout line by line through parser; also stream stderr."""
     import threading
@@ -634,14 +665,17 @@ def _stream_subprocess(
     # Surface any stderr — auth errors land here for Claude Code -p mode.
     for line in stderr_lines:
         if "not logged in" in line.lower() or "please run /login" in line.lower():
-            print_fn(
-                f"[Claude Code: not authenticated for subprocess mode.]\n"
-                "Claude Code's interactive login doesn't carry into background processes.\n"
-                "Fix: open a fresh terminal (not this hub) and run:\n"
-                "  setx ANTHROPIC_API_KEY \"sk-ant-...\"\n"
-                "Get a key at: console.anthropic.com  →  API Keys\n"
-                "Then restart the hub — it will pick up the key automatically."
-            )
+            if on_auth_failure is not None:
+                on_auth_failure()
+            else:
+                print_fn(
+                    f"[Claude Code: not authenticated for subprocess mode.]\n"
+                    "Claude Code's interactive login doesn't carry into background processes.\n"
+                    "Fix: open a fresh terminal (not this hub) and run:\n"
+                    "  setx ANTHROPIC_API_KEY \"sk-ant-...\"\n"
+                    "Get a key at: console.anthropic.com  →  API Keys\n"
+                    "Then restart the hub — it will pick up the key automatically."
+                )
         elif proc.returncode != 0:
             print_fn(f"[stderr] {line[:300]}")
 
